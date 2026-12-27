@@ -1,110 +1,200 @@
 import 'dart:convert';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../models/app_settings.dart';
+import '../services/ip_resolver_client.dart';
 
 class SettingsStorage {
-  static const _keyServerId = 'openqiara_server_id';
   static const _keyPassword = 'openqiara_admin_password';
   static const _keyBackgroundMonitoring = 'openqiara_background_monitoring';
-  static const _keyConnectionMode = 'openqiara_connection_mode';
-  static const _keyDirectBaseUrl = 'openqiara_direct_base_url';
   static const _keyLocalCameraIp = 'openqiara_local_camera_ip';
-  static const _keyAutoUpdate = 'openqiara_auto_update';
-  static const _keySecondaryCameras = 'openqiara_secondary_cameras';
+  static const _keyInternetAccessEnabled = 'openqiara_internet_access_enabled';
+  static const _keyInternetAccessMode = 'openqiara_internet_access_mode';
+  static const _keyFixedPublicIp = 'openqiara_fixed_public_ip';
+  static const _keyDomainName = 'openqiara_domain_name';
+  static const _keyDynamicPublicIp = 'openqiara_dynamic_public_ip';
+  static const _keyCameraExternalPorts = 'openqiara_camera_external_ports';
+  static const _keyRooms = 'openqiara_rooms';
+
+  // Clés historiques conservées en lecture seule pour migration transparente
+  static const _legacyKeyConnectionMode = 'openqiara_connection_mode';
+  static const _legacyKeyDirectBaseUrl = 'openqiara_direct_base_url';
 
   final FlutterSecureStorage _storage;
 
   SettingsStorage()
       : _storage = const FlutterSecureStorage(
           aOptions: AndroidOptions(encryptedSharedPreferences: true),
-          iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
+          iOptions:
+              IOSOptions(accessibility: KeychainAccessibility.first_unlock),
         );
 
-  Future<AppSettings> load() async {
-    final values = await Future.wait([
-      _storage.read(key: _keyServerId),
-      _storage.read(key: _keyPassword),
-      _storage.read(key: _keyBackgroundMonitoring),
-      _storage.read(key: _keyConnectionMode),
-      _storage.read(key: _keyDirectBaseUrl),
-      _storage.read(key: _keyLocalCameraIp),
-      _storage.read(key: _keySecondaryCameras),
-      _storage.read(key: _keyAutoUpdate),
-    ]);
-
-    final secondaryCameras = _decodeSecondaryCameras(values[6]);
-    final rawAutoUpdate = values[7];
-    final autoUpdate = rawAutoUpdate == 'true'
-        ? true
-        : rawAutoUpdate == 'false'
-            ? false
-            : null;
-
-    return AppSettings(
-      serverId: values[0] ?? '',
-      adminPassword: values[1] ?? '',
-      backgroundMonitoring: values[2] != 'false',
-      connectionMode: CameraConnectionMode.fromStorage(values[3]),
-      directBaseUrl: values[4] ?? '',
-      localCameraIp: values[5] ?? '',
-      autoUpdate: autoUpdate,
-      secondaryCameras: secondaryCameras,
-    );
+  static Map<String, int> _decodePorts(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return const {};
+      final result = <String, int>{};
+      for (final entry in decoded.entries) {
+        final key = entry.key.toString().trim();
+        final port = entry.value is num
+            ? (entry.value as num).toInt()
+            : int.tryParse(entry.value.toString());
+        if (key.isNotEmpty && port != null && port >= 1 && port <= 65535) {
+          result[key] = port;
+        }
+      }
+      return Map<String, int>.unmodifiable(result);
+    } catch (_) {
+      return const {};
+    }
   }
 
-  List<SecondaryCameraConfig> _decodeSecondaryCameras(String? raw) {
+  static List<RoomGroup> _decodeRooms(String? raw) {
     if (raw == null || raw.trim().isEmpty) return const [];
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! List) return const [];
-      return decoded
-          .whereType<Map>()
-          .map(
-            (item) => SecondaryCameraConfig.fromJson(
-              Map<String, dynamic>.from(item),
-            ),
-          )
-          .toList();
+      final rooms = <RoomGroup>[];
+      final seenRoomIds = <String>{};
+      final claimedSensors = <String>{};
+      for (final item in decoded) {
+        if (item is! Map) continue;
+        final room = RoomGroup.fromJson(Map<String, dynamic>.from(item));
+        if (room.id.isEmpty ||
+            room.name.isEmpty ||
+            !seenRoomIds.add(room.id)) {
+          continue;
+        }
+        final uniqueKeys = <String>[];
+        for (final key in room.sensorKeys) {
+          if (claimedSensors.add(key)) {
+            uniqueKeys.add(key);
+          }
+        }
+        rooms.add(room.copyWith(sensorKeys: uniqueKeys));
+      }
+      return List<RoomGroup>.unmodifiable(rooms);
     } catch (_) {
       return const [];
     }
   }
 
-  Future<void> save(AppSettings settings) async {
-    final encodedSecondary = jsonEncode(
-      settings.secondaryCameras.map((c) => c.toJson()).toList(),
+  Future<AppSettings> load() async {
+    final values = await Future.wait([
+      _storage.read(key: _keyPassword),
+      _storage.read(key: _keyBackgroundMonitoring),
+      _storage.read(key: _keyLocalCameraIp),
+      _storage.read(key: _keyInternetAccessEnabled),
+      _storage.read(key: _keyInternetAccessMode),
+      _storage.read(key: _keyFixedPublicIp),
+      _storage.read(key: _keyDomainName),
+      _storage.read(key: _keyDynamicPublicIp),
+      _storage.read(key: _keyCameraExternalPorts),
+      _storage.read(key: _legacyKeyConnectionMode),
+      _storage.read(key: _legacyKeyDirectBaseUrl),
+      _storage.read(key: _keyRooms),
+    ]);
+
+    final password = values[0] ?? '';
+    final backgroundMonitoring = values[1] != 'false';
+    var localCameraIp = IpResolverClient.extractCleanHost(values[2] ?? '');
+    final rawInternetEnabled = values[3];
+    final rawInternetMode = values[4];
+    var fixedPublicIp = IpResolverClient.extractCleanHost(values[5] ?? '');
+    var domainName = IpResolverClient.extractCleanHost(values[6] ?? '');
+    var dynamicPublicIp = IpResolverClient.extractCleanHost(values[7] ?? '');
+    final cameraExternalPorts = _decodePorts(values[8]);
+    final legacyMode = values[9];
+    final legacyDirectUrl = (values[10] ?? '').trim();
+    final rooms = _decodeRooms(values[11]);
+
+    bool internetAccessEnabled;
+    InternetAccessMode internetAccessMode;
+
+    if (rawInternetEnabled != null) {
+      internetAccessEnabled = rawInternetEnabled == 'true';
+      internetAccessMode = InternetAccessMode.fromStorage(rawInternetMode);
+    } else if (legacyDirectUrl.isNotEmpty) {
+      // Migration douce depuis l'ancien format (avant la séparation local/Internet)
+      final legacyHost = IpResolverClient.extractCleanHost(legacyDirectUrl);
+      if (legacyMode == 'local_only') {
+        if (localCameraIp.isEmpty) localCameraIp = legacyHost;
+        internetAccessEnabled = false;
+        internetAccessMode = InternetAccessMode.fixedPublicIp;
+      } else if (legacyMode == 'fixed_public_ip') {
+        internetAccessEnabled = true;
+        internetAccessMode = InternetAccessMode.fixedPublicIp;
+        if (fixedPublicIp.isEmpty) fixedPublicIp = legacyHost;
+      } else if (legacyMode == 'domain_name') {
+        internetAccessEnabled = true;
+        internetAccessMode = InternetAccessMode.domainName;
+        if (domainName.isEmpty) domainName = legacyHost;
+      } else if (legacyMode == 'dynamic_id_ip_oq') {
+        internetAccessEnabled = true;
+        internetAccessMode = InternetAccessMode.dynamicPublicIp;
+        if (dynamicPublicIp.isEmpty) dynamicPublicIp = legacyHost;
+      } else {
+        internetAccessEnabled = false;
+        internetAccessMode = InternetAccessMode.fixedPublicIp;
+      }
+    } else {
+      internetAccessEnabled = false;
+      internetAccessMode = InternetAccessMode.fixedPublicIp;
+    }
+
+    return AppSettings(
+      adminPassword: password,
+      backgroundMonitoring: backgroundMonitoring,
+      localCameraIp: localCameraIp,
+      internetAccessEnabled: internetAccessEnabled,
+      internetAccessMode: internetAccessMode,
+      fixedPublicIp: fixedPublicIp,
+      domainName: domainName,
+      dynamicPublicIp: dynamicPublicIp,
+      cameraExternalPorts: cameraExternalPorts,
+      rooms: rooms,
     );
+  }
+
+  Future<void> save(AppSettings settings) async {
     await Future.wait([
-      _storage.write(
-        key: _keyServerId,
-        value: settings.normalizedServerId,
-      ),
       _storage.write(key: _keyPassword, value: settings.adminPassword),
       _storage.write(
         key: _keyBackgroundMonitoring,
         value: settings.backgroundMonitoring ? 'true' : 'false',
       ),
       _storage.write(
-        key: _keyConnectionMode,
-        value: settings.connectionMode.storageValue,
-      ),
-      _storage.write(
-        key: _keyDirectBaseUrl,
-        value: settings.directBaseUrl.trim(),
-      ),
-      _storage.write(
         key: _keyLocalCameraIp,
         value: settings.knownLocalCameraIp,
       ),
       _storage.write(
-        key: _keySecondaryCameras,
-        value: encodedSecondary,
+        key: _keyInternetAccessEnabled,
+        value: settings.internetAccessEnabled ? 'true' : 'false',
       ),
-      if (settings.autoUpdate != null)
-        _storage.write(
-          key: _keyAutoUpdate,
-          value: settings.autoUpdate! ? 'true' : 'false',
-        ),
+      _storage.write(
+        key: _keyInternetAccessMode,
+        value: settings.internetAccessMode.storageValue,
+      ),
+      _storage.write(
+        key: _keyFixedPublicIp,
+        value: IpResolverClient.extractCleanHost(settings.fixedPublicIp),
+      ),
+      _storage.write(
+        key: _keyDomainName,
+        value: IpResolverClient.extractCleanHost(settings.domainName),
+      ),
+      _storage.write(
+        key: _keyDynamicPublicIp,
+        value: IpResolverClient.extractCleanHost(settings.dynamicPublicIp),
+      ),
+      _storage.write(
+        key: _keyCameraExternalPorts,
+        value: jsonEncode(settings.cameraExternalPorts),
+      ),
+      _storage.write(
+        key: _keyRooms,
+        value: jsonEncode(settings.rooms.map((r) => r.toJson()).toList()),
+      ),
     ]);
   }
 

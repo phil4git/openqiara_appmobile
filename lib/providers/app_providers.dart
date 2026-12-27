@@ -57,12 +57,6 @@ typedef LocalCameraSetAdminPassword = Future<void> Function(
   String currentPassword,
 });
 
-typedef LocalCameraSetAutoUpdate = Future<void> Function(
-  String baseUrl,
-  bool autoUpdate, {
-  String adminPassword,
-});
-
 /// Sonde de connectivité locale vers `GET <baseUrl>/api/v1/status` d'openqiarad,
 /// détecte si un mot de passe admin est exigé (401/403) ou absent, et résout l'IPv4 locale.
 final localCameraProbeProvider = Provider<LocalCameraProbe>(
@@ -153,20 +147,6 @@ final localCameraSetAdminPasswordProvider =
   },
 );
 
-/// Configure les mises à jour automatiques sur une caméra locale (`PUT /api/v1/config/update`).
-final localCameraSetAutoUpdateProvider = Provider<LocalCameraSetAutoUpdate>(
-  (ref) => (
-    String baseUrl,
-    bool autoUpdate, {
-    String adminPassword = '',
-  }) async {
-    await OpenQiaraClient(
-      baseUrl: baseUrl,
-      adminPassword: adminPassword,
-    ).setAutoUpdate(autoUpdate);
-  },
-);
-
 /// Charge et persiste la configuration dans flutter_secure_storage
 class SettingsNotifier extends AsyncNotifier<AppSettings> {
   @override
@@ -179,7 +159,7 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
     state = AsyncData(next);
   }
 
-  /// Persiste immédiatement l'IP locale connue de la caméra principale (validée à l'étape 2),
+  /// Persiste immédiatement l'IP locale connue de la caméra principale (validée à l'étape 1),
   /// indépendamment du mode de connexion choisi ensuite (local ou Internet).
   Future<void> saveLocalCameraIp(String localIp) async {
     final cleanIp = IpResolverClient.extractCleanHost(localIp);
@@ -192,178 +172,20 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
     state = AsyncData(next);
   }
 
-  /// Ajoute une caméra secondaire à la liste persistée.
-  Future<void> addSecondaryCamera(SecondaryCameraConfig camera) async {
-    final current = state.valueOrNull ??
-        await ref.read(settingsStorageProvider).load();
-    final next = current.copyWith(
-      secondaryCameras: [...current.secondaryCameras, camera],
-    );
-    await ref.read(settingsStorageProvider).save(next);
-    state = AsyncData(next);
-  }
-
-  /// Renomme une caméra secondaire identifiée par [cameraId].
-  Future<void> renameSecondaryCamera(String cameraId, String newName) async {
-    final trimmed = newName.trim();
-    if (trimmed.isEmpty) return;
-    final current = state.valueOrNull ??
-        await ref.read(settingsStorageProvider).load();
-    final updated = current.secondaryCameras
-        .map((c) => c.id == cameraId ? c.copyWith(name: trimmed) : c)
-        .toList();
-    final next = current.copyWith(secondaryCameras: updated);
-    await ref.read(settingsStorageProvider).save(next);
-    state = AsyncData(next);
-  }
-
-  /// Met à jour le mot de passe admin mémorisé d'une caméra secondaire.
-  Future<void> updateSecondaryCameraPassword(
-    String cameraId,
-    String newPassword,
-  ) async {
-    final current = state.valueOrNull ??
-        await ref.read(settingsStorageProvider).load();
-    final updated = current.secondaryCameras
-        .map((c) => c.id == cameraId ? c.copyWith(adminPassword: newPassword) : c)
-        .toList();
-    final next = current.copyWith(secondaryCameras: updated);
-    await ref.read(settingsStorageProvider).save(next);
-    state = AsyncData(next);
-  }
-
-  /// Supprime une caméra secondaire de la liste persistée.
-  Future<void> removeSecondaryCamera(String cameraId) async {
-    final current = state.valueOrNull ??
-        await ref.read(settingsStorageProvider).load();
-    final updated =
-        current.secondaryCameras.where((c) => c.id != cameraId).toList();
-    final next = current.copyWith(secondaryCameras: updated);
-    await ref.read(settingsStorageProvider).save(next);
-    state = AsyncData(next);
-  }
-
-  /// Persiste la valeur de référence `autoUpdate` de la caméra principale.
-  Future<void> saveAutoUpdateReference(bool enabled) async {
-    final current = state.valueOrNull ??
-        await ref.read(settingsStorageProvider).load();
-    if (current.autoUpdate == enabled) return;
-    final next = current.copyWith(autoUpdate: enabled);
-    await ref.read(settingsStorageProvider).save(next);
-    state = AsyncData(next);
-  }
-
-  /// Met à jour le paramètre `autoUpdate` mémorisé d'une caméra secondaire.
-  Future<void> updateSecondaryCameraAutoUpdate(
-    String cameraId,
-    bool enabled,
-  ) async {
-    final current = state.valueOrNull ??
-        await ref.read(settingsStorageProvider).load();
-    final updated = current.secondaryCameras
-        .map((c) => c.id == cameraId ? c.copyWith(autoUpdate: enabled) : c)
-        .toList();
-    final next = current.copyWith(secondaryCameras: updated);
-    await ref.read(settingsStorageProvider).save(next);
-    state = AsyncData(next);
-  }
-
-  /// Tente de synchroniser les paramètres partagés (mot de passe admin puis
-  /// mises à jour automatiques) de toutes les caméras secondaires en attente
-  /// pour les aligner sur ceux de la caméra principale.
-  /// Retourne le nombre de caméras secondaires ayant eu au moins une mise à jour.
-  Future<int> syncPendingSecondarySettings(
-    SecondaryCameraController controller,
-  ) async {
-    final current = state.valueOrNull ??
-        await ref.read(settingsStorageProvider).load();
-    final primaryPassword = current.adminPassword;
-    final primaryAutoUpdate = current.autoUpdate;
-    if (!current.hasPendingSecondarySync) {
-      return 0;
-    }
-
-    var syncedCameras = 0;
-    final syncedPasswordsById = <String, String>{};
-    final syncedAutoUpdateById = <String, bool>{};
-
-    for (final cam in current.secondaryCameras) {
-      var effectiveCam = cam;
-      var cameraChanged = false;
-
-      if (effectiveCam.needsPasswordSync(primaryPassword)) {
-        final ok = await controller.syncPasswordWithPrimary(
-          effectiveCam,
-          primaryPassword,
-        );
-        if (ok) {
-          syncedPasswordsById[cam.id] = primaryPassword;
-          effectiveCam = effectiveCam.copyWith(adminPassword: primaryPassword);
-          cameraChanged = true;
-        } else {
-          // Sans le bon mot de passe, inutile de tenter les autres réglages
-          continue;
-        }
-      }
-
-      if (effectiveCam.needsAutoUpdateSync(primaryAutoUpdate)) {
-        final ok = await controller.syncAutoUpdateWithPrimary(
-          effectiveCam,
-          primaryAutoUpdate!,
-        );
-        if (ok) {
-          syncedAutoUpdateById[cam.id] = primaryAutoUpdate;
-          cameraChanged = true;
-        }
-      }
-
-      if (cameraChanged) {
-        syncedCameras++;
-      }
-    }
-
-    if (syncedCameras > 0) {
-      final latest = state.valueOrNull ?? current;
-      final merged = latest.secondaryCameras.map((c) {
-        var nextCam = c;
-        if (syncedPasswordsById.containsKey(c.id)) {
-          nextCam = nextCam.copyWith(adminPassword: syncedPasswordsById[c.id]);
-        }
-        if (syncedAutoUpdateById.containsKey(c.id)) {
-          nextCam = nextCam.copyWith(autoUpdate: syncedAutoUpdateById[c.id]);
-        }
-        return nextCam;
-      }).toList();
-      final next = latest.copyWith(secondaryCameras: merged);
-      await ref.read(settingsStorageProvider).save(next);
-      state = AsyncData(next);
-    }
-
-    return syncedCameras;
-  }
-
-  /// Alias conservé pour synchroniser les caméras secondaires en attente.
-  Future<int> syncPendingSecondaryPasswords(
-    SecondaryCameraController controller,
-  ) =>
-      syncPendingSecondarySettings(controller);
-
   /// Vérifie si le téléphone est sur le réseau local du domicile (en sondant
-  /// la caméra principale sur son IP locale). Si c'est le cas et qu'au moins une
-  /// caméra utilise le mode IP publique dynamique, vérifie l'IPv4 publique
-  /// courante et met automatiquement à jour les URLs si elle a changé.
-  /// Retourne `true` si au moins une URL a été mise à jour.
+  /// la caméra principale sur son IP locale). Si c'est le cas et que le mode
+  /// IP publique dynamique est actif, vérifie l'IPv4 publique courante et met
+  /// automatiquement à jour l'IP publique dynamique si elle a changé.
   Future<bool> refreshDynamicPublicIpIfAtHome({
     required LocalCameraProbe probe,
     required IpResolverClient resolver,
   }) async {
     final current = state.valueOrNull ??
         await ref.read(settingsStorageProvider).load();
-    if (!current.hasDynamicPublicIpCamera) return false;
+    if (!current.usesDynamicPublicIp) return false;
 
-    final localIp = current.knownLocalCameraIp;
-    final localUrl = localIp.isNotEmpty
-        ? IpResolverClient.buildLocalCameraBaseUrl(localIp)
+    final localUrl = current.primaryLocalBaseUrl.isNotEmpty
+        ? current.primaryLocalBaseUrl
         : 'http://openqiara.local';
 
     try {
@@ -388,154 +210,206 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
     if (!IpResolverClient.isValidIpv4Address(newPublicIp)) return false;
 
     final latest = state.valueOrNull ?? current;
-    var changed = false;
+    if (!latest.usesDynamicPublicIp) return false;
 
-    var nextPrimaryUrl = latest.directBaseUrl.trim();
-    if (latest.usesDynamicDirectory) {
-      final expectedPrimaryUrl = IpResolverClient.buildExternalCameraBaseUrl(
-        newPublicIp,
-        port: IpResolverClient.openQiaraPort,
-      );
-      if (expectedPrimaryUrl != nextPrimaryUrl) {
-        nextPrimaryUrl = expectedPrimaryUrl;
-        changed = true;
-      }
+    final currentDynamic =
+        IpResolverClient.extractCleanHost(latest.dynamicPublicIp);
+    if (currentDynamic == newPublicIp) {
+      return false;
     }
 
-    final nextSecondaries = latest.secondaryCameras.map((cam) {
-      if (!cam.usesDynamicDirectory) return cam;
-      final port = cam.externalPort ?? (IpResolverClient.openQiaraPort + 1);
-      final expectedUrl = IpResolverClient.buildExternalCameraBaseUrl(
-        newPublicIp,
-        port: port,
-      );
-      if (expectedUrl != cam.directBaseUrl.trim()) {
-        changed = true;
-        return cam.copyWith(directBaseUrl: expectedUrl);
-      }
-      return cam;
-    }).toList();
-
-    if (!changed) return false;
-
-    final next = latest.copyWith(
-      directBaseUrl: nextPrimaryUrl,
-      secondaryCameras: nextSecondaries,
-    );
+    final next = latest.copyWith(dynamicPublicIp: newPublicIp);
     await ref.read(settingsStorageProvider).save(next);
     state = AsyncData(next);
     return true;
   }
+
+  /// Ajoute une pièce vide dans l'onglet Accueil.
+  Future<RoomGroup> addRoom(String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError('Le nom de la pièce ne peut pas être vide.');
+    }
+    final current = state.valueOrNull ??
+        await ref.read(settingsStorageProvider).load();
+    final existingIds = current.rooms.map((r) => r.id).toSet();
+    var seq = DateTime.now().microsecondsSinceEpoch;
+    var id = 'room_$seq';
+    while (existingIds.contains(id)) {
+      seq++;
+      id = 'room_$seq';
+    }
+    final room = RoomGroup(id: id, name: trimmed);
+    final next = current.copyWith(rooms: [...current.rooms, room]);
+    await ref.read(settingsStorageProvider).save(next);
+    state = AsyncData(next);
+    return room;
+  }
+
+  /// Supprime une pièce ; les capteurs qui y étaient rattachés deviennent non associés.
+  Future<void> deleteRoom(String roomId) async {
+    final current = state.valueOrNull ??
+        await ref.read(settingsStorageProvider).load();
+    final nextRooms = current.rooms.where((r) => r.id != roomId).toList();
+    if (nextRooms.length == current.rooms.length) return;
+    final next = current.copyWith(rooms: nextRooms);
+    await ref.read(settingsStorageProvider).save(next);
+    state = AsyncData(next);
+  }
+
+  /// Associe exactement [selectedSensorKeys] (en conservant leur ordre) à la
+  /// pièce [roomId] et retire automatiquement ces capteurs de toute autre pièce.
+  Future<void> assignSensorsToRoom(
+    String roomId,
+    Iterable<String> selectedSensorKeys,
+  ) async {
+    final current = state.valueOrNull ??
+        await ref.read(settingsStorageProvider).load();
+    if (!current.rooms.any((r) => r.id == roomId)) return;
+
+    final ordered = <String>[];
+    final seen = <String>{};
+    for (final raw in selectedSensorKeys) {
+      final k = raw.trim();
+      if (k.isNotEmpty && seen.add(k)) {
+        ordered.add(k);
+      }
+    }
+
+    final nextRooms = current.rooms.map((room) {
+      if (room.id == roomId) {
+        return room.copyWith(sensorKeys: ordered);
+      }
+      final remaining =
+          room.sensorKeys.where((k) => !seen.contains(k)).toList();
+      return room.copyWith(sensorKeys: remaining);
+    }).toList();
+
+    final next = current.copyWith(rooms: nextRooms);
+    await ref.read(settingsStorageProvider).save(next);
+    state = AsyncData(next);
+  }
+
+  /// Déplace une pièce vers le haut (`delta = -1`) ou vers le bas (`delta = 1`).
+  Future<void> moveRoom(String roomId, {required int delta}) async {
+    final current = state.valueOrNull ??
+        await ref.read(settingsStorageProvider).load();
+    final index = current.rooms.indexWhere((r) => r.id == roomId);
+    if (index < 0) return;
+    final targetIndex = index + delta;
+    if (targetIndex < 0 || targetIndex >= current.rooms.length) return;
+
+    final nextRooms = [...current.rooms];
+    final moved = nextRooms.removeAt(index);
+    nextRooms.insert(targetIndex, moved);
+
+    final next = current.copyWith(rooms: nextRooms);
+    await ref.read(settingsStorageProvider).save(next);
+    state = AsyncData(next);
+  }
 }
 
-/// Service léger pour les caméras secondaires (uniquement joignabilité,
-/// flux vidéo HLS, cache objectif et mot de passe admin — jamais d'alarme ni SSE).
+/// Service d'accès aux caméras secondaires (satellites) découvertes via
+/// `/api/v1/sensors` (`type == "CAM"`, IP locale dans `sensor.host`).
+/// Utilise l'URL publique (`http://<hôte>:<port>`) lorsque l'accès depuis
+/// Internet est configuré, sinon l'URL locale (`http://<host>`).
+/// Un satellite expose `GET /api/v1/status` et `GET /stream/index.m3u8` ;
+/// le pilotage du clapet passe par le hub (`POST /api/v1/commands/shutter` + `sensor_id`).
 class SecondaryCameraController {
   SecondaryCameraController();
 
-  Future<String> resolveBaseUrl(SecondaryCameraConfig camera) async {
-    final direct = camera.directBaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
-    if (direct.isEmpty) {
-      throw StateError('URL de la caméra secondaire non configurée.');
+  String requireBaseUrl(
+    Sensor camera, {
+    AppSettings? settings,
+    List<Sensor> secondaryCameras = const [],
+  }) {
+    final url = settings != null
+        ? settings.effectiveSecondaryBaseUrl(camera, secondaryCameras)
+        : camera.localBaseUrl;
+    if (url == null || url.isEmpty) {
+      throw StateError(
+        'Adresse IP locale de « ${camera.label} » non encore annoncée par la caméra.',
+      );
     }
-    return direct;
+    return url;
   }
 
-  OpenQiaraClient _clientFor(String baseUrl, SecondaryCameraConfig camera) =>
-      OpenQiaraClient(baseUrl: baseUrl, adminPassword: camera.adminPassword);
+  /// URL directe du flux HLS servi par une caméra satellite (`<baseUrl>/stream/index.m3u8`).
+  String streamUrlFor(
+    Sensor camera, {
+    AppSettings? settings,
+    List<Sensor> secondaryCameras = const [],
+  }) =>
+      '${requireBaseUrl(camera, settings: settings, secondaryCameras: secondaryCameras)}/stream/index.m3u8';
 
-  /// Vérifie si la caméra secondaire est joignable (retourne `true` si l'URL répond).
-  Future<bool> checkReachable(SecondaryCameraConfig camera) async {
+  OpenQiaraClient _clientFor(
+    Sensor camera, {
+    required String adminPassword,
+    AppSettings? settings,
+    List<Sensor> secondaryCameras = const [],
+  }) =>
+      OpenQiaraClient(
+        baseUrl: requireBaseUrl(
+          camera,
+          settings: settings,
+          secondaryCameras: secondaryCameras,
+        ),
+        adminPassword: adminPassword,
+      );
+
+  /// Vérifie si la caméra secondaire est joignable sur son URL effective (`GET /api/v1/status`).
+  Future<bool> checkReachable(
+    Sensor camera, {
+    required String adminPassword,
+    AppSettings? settings,
+    List<Sensor> secondaryCameras = const [],
+  }) async {
+    final url = settings != null
+        ? settings.effectiveSecondaryBaseUrl(camera, secondaryCameras)
+        : camera.localBaseUrl;
+    if (url == null || url.isEmpty) return false;
     try {
-      final baseUrl = await resolveBaseUrl(camera);
-      await _clientFor(baseUrl, camera).fetchStatus();
+      await _clientFor(
+        camera,
+        adminPassword: adminPassword,
+        settings: settings,
+        secondaryCameras: secondaryCameras,
+      ).fetchStatus();
       return true;
     } catch (_) {
       return false;
     }
   }
 
-  /// Ouvre le cache objectif, relance HLS et renvoie l'URL HLS prête à lire.
-  Future<String> startStream(SecondaryCameraConfig camera) async {
-    final baseUrl = await resolveBaseUrl(camera);
-    await _clientFor(baseUrl, camera).startCameraStream();
-    return '$baseUrl/stream/720p/HLS_TEST.m3u8';
-  }
-
-  /// Ferme le cache objectif d'une caméra secondaire (jamais armée).
-  Future<void> closeShutter(SecondaryCameraConfig camera) async {
-    final baseUrl = await resolveBaseUrl(camera);
-    await _clientFor(baseUrl, camera).setShutter(open: false);
-  }
-
   /// Lit le paramètre `upside_down` d'une caméra secondaire (`GET /api/v1/config/camera`).
-  Future<bool> fetchUpsideDown(SecondaryCameraConfig camera) async {
-    final baseUrl = await resolveBaseUrl(camera);
-    return _clientFor(baseUrl, camera).fetchCameraUpsideDown();
+  Future<bool> fetchUpsideDown(
+    Sensor camera, {
+    required String adminPassword,
+    AppSettings? settings,
+    List<Sensor> secondaryCameras = const [],
+  }) async {
+    return _clientFor(
+      camera,
+      adminPassword: adminPassword,
+      settings: settings,
+      secondaryCameras: secondaryCameras,
+    ).fetchCameraUpsideDown();
   }
 
   /// Modifie le paramètre `upside_down` d'une caméra secondaire (`PUT /api/v1/config/camera`).
   Future<bool> setUpsideDown(
-    SecondaryCameraConfig camera,
-    bool upsideDown,
-  ) async {
-    final baseUrl = await resolveBaseUrl(camera);
-    return _clientFor(baseUrl, camera).setCameraUpsideDown(upsideDown);
-  }
-
-  /// Modifie le mot de passe admin d'une caméra secondaire (`PUT /api/v1/config/admin`).
-  Future<void> setAdminPassword(
-    SecondaryCameraConfig camera,
-    String newPassword,
-  ) async {
-    final baseUrl = await resolveBaseUrl(camera);
-    await _clientFor(baseUrl, camera).setAdminPassword(newPassword);
-  }
-
-  /// Tente de synchroniser le mot de passe d'une caméra secondaire avec
-  /// [primaryPassword]. Retourne `true` si la caméra est désormais synchronisée
-  /// (mise à jour effectuée ou mot de passe déjà appliqué côté caméra), `false` sinon.
-  Future<bool> syncPasswordWithPrimary(
-    SecondaryCameraConfig camera,
-    String primaryPassword,
-  ) async {
-    if (!camera.needsPasswordSync(primaryPassword)) return true;
-    try {
-      final baseUrl = await resolveBaseUrl(camera);
-      try {
-        await _clientFor(baseUrl, camera).setAdminPassword(primaryPassword);
-        return true;
-      } on DioException catch (e) {
-        final code = e.response?.statusCode;
-        if (code == 401 || code == 403) {
-          // Vérifie si la caméra possède déjà le mot de passe principal
-          await OpenQiaraClient(
-            baseUrl: baseUrl,
-            adminPassword: primaryPassword,
-          ).fetchStatus();
-          return true;
-        }
-        return false;
-      }
-    } catch (_) {
-      return false;
-    }
-  }
-
-  /// Tente de synchroniser le paramètre `auto` (`PUT /api/v1/config/update`)
-  /// d'une caméra secondaire avec [primaryAutoUpdate].
-  Future<bool> syncAutoUpdateWithPrimary(
-    SecondaryCameraConfig camera,
-    bool primaryAutoUpdate,
-  ) async {
-    if (!camera.needsAutoUpdateSync(primaryAutoUpdate)) return true;
-    try {
-      final baseUrl = await resolveBaseUrl(camera);
-      await _clientFor(baseUrl, camera).setAutoUpdate(primaryAutoUpdate);
-      return true;
-    } catch (_) {
-      return false;
-    }
+    Sensor camera,
+    bool upsideDown, {
+    required String adminPassword,
+    AppSettings? settings,
+    List<Sensor> secondaryCameras = const [],
+  }) async {
+    return _clientFor(
+      camera,
+      adminPassword: adminPassword,
+      settings: settings,
+      secondaryCameras: secondaryCameras,
+    ).setCameraUpsideDown(upsideDown);
   }
 }
 
@@ -652,24 +526,33 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
         final s = async.valueOrNull;
         if (s == null) return null;
         return (
-          serverId: s.serverId,
           adminPassword: s.adminPassword,
           backgroundMonitoring: s.backgroundMonitoring,
-          connectionMode: s.connectionMode,
-          directBaseUrl: s.directBaseUrl,
           localCameraIp: s.localCameraIp,
+          internetAccessEnabled: s.internetAccessEnabled,
+          internetAccessMode: s.internetAccessMode,
+          fixedPublicIp: s.fixedPublicIp,
+          domainName: s.domainName,
+          dynamicPublicIp: s.dynamicPublicIp,
+          primaryExternalPort: s.primaryExternalPort,
         );
       }),
     );
     final settings = primarySnapshot == null
         ? null
         : AppSettings(
-            serverId: primarySnapshot.serverId,
             adminPassword: primarySnapshot.adminPassword,
             backgroundMonitoring: primarySnapshot.backgroundMonitoring,
-            connectionMode: primarySnapshot.connectionMode,
-            directBaseUrl: primarySnapshot.directBaseUrl,
             localCameraIp: primarySnapshot.localCameraIp,
+            internetAccessEnabled: primarySnapshot.internetAccessEnabled,
+            internetAccessMode: primarySnapshot.internetAccessMode,
+            fixedPublicIp: primarySnapshot.fixedPublicIp,
+            domainName: primarySnapshot.domainName,
+            dynamicPublicIp: primarySnapshot.dynamicPublicIp,
+            cameraExternalPorts: {
+              AppSettings.primaryCameraPortKey:
+                  primarySnapshot.primaryExternalPort,
+            },
           );
 
     _teardown();
@@ -682,7 +565,7 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
       Future.microtask(notifications.stopMonitorService);
       return const OpenQiaraState(
         connection: ConnectionStatus.unconfigured,
-        lastMessage: 'Configurez l\'ID du serveur OpenQiara dans les réglages.',
+        lastMessage: 'Associez la caméra OpenQiara dans les réglages.',
       );
     }
 
@@ -717,7 +600,7 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
       return;
     }
 
-    final resolvedUrl = settings.directBaseUrl.trim();
+    final resolvedUrl = settings.effectivePrimaryBaseUrl.trim();
     if (resolvedUrl.isEmpty) {
       state = state.copyWith(
         connection: ConnectionStatus.unconfigured,
@@ -964,16 +847,38 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
     String? label,
     bool? nightAllowed,
     bool? instant,
+    Duration? receiveTimeout,
   }) async {
     if (_client == null) {
       throw StateError('Serveur OpenQiara non configuré.');
     }
-    await _client!.updateSensor(
-      sensorId,
-      label: label,
-      nightAllowed: nightAllowed,
-      instant: instant,
-    );
+    try {
+      await _client!.updateSensor(
+        sensorId,
+        label: label,
+        nightAllowed: nightAllowed,
+        instant: instant,
+        receiveTimeout: receiveTimeout ?? const Duration(seconds: 30),
+      );
+    } on DioException catch (e) {
+      if (e.type != DioExceptionType.receiveTimeout) rethrow;
+      // En cas de dépassement du délai de réponse (ex. renommage d'une caméra
+      // dont la centrale applique le nom avant de répondre), on vérifie l'état
+      // réel sur GET /api/v1/sensors avant de signaler une erreur.
+      try {
+        final fresh = await _client!.fetchSensors();
+        state = state.copyWith(sensors: fresh);
+        final updated = fresh.where((s) => s.id == sensorId).firstOrNull;
+        final applied = updated != null &&
+            (label == null || updated.label == label) &&
+            (nightAllowed == null || updated.nightAllowed == nightAllowed) &&
+            (instant == null || updated.instant == instant);
+        if (applied) return;
+      } catch (_) {
+        // Si la vérification échoue, on remonte le timeout initial.
+      }
+      rethrow;
+    }
     final patch = <String, dynamic>{
       if (label != null) 'label': label,
       if (nightAllowed != null) 'night_allowed': nightAllowed,
@@ -1021,49 +926,20 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
       final auto = await client.fetchAutoUpdate();
       if (gen != _sessionGen) return;
       state = state.copyWith(autoUpdateEnabled: auto);
-      await ref.read(settingsProvider.notifier).saveAutoUpdateReference(auto);
     } on DioException catch (e) {
       if (gen != _sessionGen) return;
       state = state.copyWith(lastMessage: OpenQiaraClient.formatDioError(e));
     }
   }
 
-  /// Modifie le paramètre mises à jour automatiques de la caméra principale puis
-  /// de toutes les caméras secondaires associées. Si la caméra principale échoue,
-  /// aucune caméra secondaire n'est modifiée. Les caméras secondaires injoignables
-  /// conservent leur ancienne valeur et seront synchronisées dès qu'elles répondront.
-  /// Retourne le nombre de caméras secondaires encore en attente de synchronisation.
-  Future<int> setAutoUpdate(bool enabled) async {
+  /// Modifie le paramètre mises à jour automatiques de la caméra principale.
+  /// Les caméras secondaires suivent automatiquement la version du hub côté openqiarad.
+  Future<void> setAutoUpdate(bool enabled) async {
     if (_client == null) {
       throw StateError('Serveur OpenQiara non configuré.');
     }
     final actual = await _client!.setAutoUpdate(enabled);
     state = state.copyWith(autoUpdateEnabled: actual);
-
-    final current = ref.read(settingsProvider).valueOrNull ??
-        await ref.read(settingsStorageProvider).load();
-    final secondaryController = ref.read(secondaryCameraControllerProvider);
-    var pendingCount = 0;
-    final updatedSecondaries = <SecondaryCameraConfig>[];
-
-    for (final cam in current.secondaryCameras) {
-      final synced =
-          await secondaryController.syncAutoUpdateWithPrimary(cam, actual);
-      if (synced) {
-        updatedSecondaries.add(cam.copyWith(autoUpdate: actual));
-      } else {
-        updatedSecondaries.add(cam);
-        pendingCount++;
-      }
-    }
-
-    await ref.read(settingsProvider.notifier).updateSettings(
-          current.copyWith(
-            autoUpdate: actual,
-            secondaryCameras: updatedSecondaries,
-          ),
-        );
-    return pendingCount;
   }
 
   Future<void> refreshWebConfig() async {
@@ -1134,12 +1010,11 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
     state = state.copyWith(cameraUpsideDown: actual);
   }
 
-  /// Change le mot de passe admin de la caméra principale puis de toutes les
-  /// caméras secondaires associées. Si la caméra principale échoue, aucune caméra
-  /// secondaire n'est modifiée. Les caméras secondaires injoignables conservent
-  /// leur ancien mot de passe et seront synchronisées dès qu'elles répondront.
-  /// Retourne le nombre de caméras secondaires encore en attente de synchronisation.
-  Future<int> changeAdminPassword(String newPassword) async {
+  /// Change le mot de passe admin sur la caméra principale (hub) uniquement.
+  /// Les caméras secondaires (satellites) n'exposent pas `PUT /api/v1/config/admin`
+  /// et reçoivent automatiquement le nouveau `admin_password_hash` du hub à leur
+  /// prochaine annonce (`POST /api/v1/satellites/announce`, chaque minute).
+  Future<void> changeAdminPassword(String newPassword) async {
     if (_client == null) {
       throw StateError('Serveur OpenQiara non configuré.');
     }
@@ -1147,28 +1022,9 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
 
     final current = ref.read(settingsProvider).valueOrNull ??
         await ref.read(settingsStorageProvider).load();
-
-    final secondaryController = ref.read(secondaryCameraControllerProvider);
-    var pendingCount = 0;
-    final updatedSecondaries = <SecondaryCameraConfig>[];
-    for (final cam in current.secondaryCameras) {
-      final synced =
-          await secondaryController.syncPasswordWithPrimary(cam, newPassword);
-      if (synced) {
-        updatedSecondaries.add(cam.copyWith(adminPassword: newPassword));
-      } else {
-        updatedSecondaries.add(cam);
-        pendingCount++;
-      }
-    }
-
     await ref.read(settingsProvider.notifier).updateSettings(
-          current.copyWith(
-            adminPassword: newPassword,
-            secondaryCameras: updatedSecondaries,
-          ),
+          current.copyWith(adminPassword: newPassword),
         );
-    return pendingCount;
   }
 
   Future<void> rebootCamera() async {
@@ -1390,30 +1246,50 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
     }
   }
 
-  Future<bool> startCameraStream() async {
-    if (_client == null) return false;
+  Future<String?> startCameraStream() async {
+    if (_client == null) return null;
     try {
-      await _client!.startCameraStream();
+      final path = await _client!.startCameraStream();
       state = state.copyWith(
         camera: state.camera.copyWith(shutterOpen: true),
       );
-      return true;
+      final base = state.resolvedBaseUrl;
+      if (base == null) return null;
+      final normalizedPath = path.startsWith('/') ? path : '/$path';
+      return '$base$normalizedPath';
     } on DioException catch (e) {
       state = state.copyWith(lastMessage: OpenQiaraClient.formatDioError(e));
-      return false;
+      return null;
     }
   }
 
-  Future<bool> setShutter({required bool open}) async {
+  Future<bool> setShutter({required bool open, dynamic sensorId}) async {
     if (_client == null) return false;
     try {
-      final actualOpen = await _client!.setShutter(open: open);
-      state = state.copyWith(
-        camera: state.camera.copyWith(shutterOpen: actualOpen),
-        lastMessage: actualOpen
-            ? 'Commande d\'ouverture du cache objectif envoyée.'
-            : 'Commande de fermeture du cache objectif envoyée.',
-      );
+      final actualOpen =
+          await _client!.setShutter(open: open, sensorId: sensorId);
+      if (sensorId == null) {
+        state = state.copyWith(
+          camera: state.camera.copyWith(shutterOpen: actualOpen),
+          lastMessage: actualOpen
+              ? 'Commande d\'ouverture du cache objectif envoyée.'
+              : 'Commande de fermeture du cache objectif envoyée.',
+        );
+      } else {
+        final nextSensors = state.sensors
+            .map(
+              (s) => s.id == sensorId
+                  ? s.mergeJson({'shutter_open': actualOpen})
+                  : s,
+            )
+            .toList();
+        state = state.copyWith(
+          sensors: nextSensors,
+          lastMessage: actualOpen
+              ? 'Commande d\'ouverture du cache objectif envoyée.'
+              : 'Commande de fermeture du cache objectif envoyée.',
+        );
+      }
       return true;
     } on DioException catch (e) {
       state = state.copyWith(lastMessage: OpenQiaraClient.formatDioError(e));

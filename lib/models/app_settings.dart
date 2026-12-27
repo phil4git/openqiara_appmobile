@@ -1,278 +1,301 @@
 import '../services/ip_resolver_client.dart';
+import 'openqiara_models.dart';
 
-/// Mode de connexion à la caméra OpenQiara choisi lors du parcours d'association.
-enum CameraConnectionMode {
-  /// Réseau local uniquement : `http://<IP LOCALE>` (port 80).
-  localOnly('local_only'),
-
-  /// Accès extérieur par IP publique fixe : `http://<IP FIXE>:8353`.
+/// Mode d'adressage utilisé lorsque l'accès depuis Internet est activé.
+enum InternetAccessMode {
+  /// Accès extérieur par IP publique fixe : `http://<IP FIXE>:<port>`.
   fixedPublicIp('fixed_public_ip'),
 
-  /// Accès extérieur par nom de domaine : `http://<NOM DE DOMAINE>:8353`.
+  /// Accès extérieur par nom de domaine : `http://<NOM DE DOMAINE>:<port>`.
   domainName('domain_name'),
 
-  /// Accès extérieur par IP publique dynamique détectée et mise à jour automatiquement au domicile.
-  dynamicIdIpOq('dynamic_id_ip_oq');
+  /// Accès extérieur par IP publique dynamique mise à jour automatiquement au domicile.
+  dynamicPublicIp('dynamic_public_ip');
 
   final String storageValue;
-  const CameraConnectionMode(this.storageValue);
+  const InternetAccessMode(this.storageValue);
 
-  static CameraConnectionMode fromStorage(String? value) {
-    return CameraConnectionMode.values.firstWhere(
+  static InternetAccessMode fromStorage(String? value) {
+    if (value == 'dynamic_id_ip_oq') {
+      return InternetAccessMode.dynamicPublicIp;
+    }
+    return InternetAccessMode.values.firstWhere(
       (e) => e.storageValue == value,
-      orElse: () => CameraConnectionMode.dynamicIdIpOq,
+      orElse: () => InternetAccessMode.fixedPublicIp,
     );
   }
 }
 
-/// Configuration persistée d'une caméra secondaire (flux vidéo HLS + cache objectif + mot de passe admin).
-class SecondaryCameraConfig {
+/// Pièce de la maison regroupant des capteurs dans l'onglet Accueil.
+/// Un capteur (identifié par [sensorKey], ou [primaryCameraSensorKey] pour la
+/// caméra principale) ne peut être associé qu'à une seule pièce.
+class RoomGroup {
+  static const String primaryCameraSensorKey = '__primary_camera__';
+
   final String id;
   final String name;
-  final String serverId;
-  final String adminPassword;
-  final CameraConnectionMode connectionMode;
-  final String directBaseUrl;
-  final String localCameraIp;
-  final int? externalPort;
-  final bool? autoUpdate;
+  final List<String> sensorKeys;
 
-  const SecondaryCameraConfig({
+  const RoomGroup({
     required this.id,
     required this.name,
-    required this.serverId,
-    required this.adminPassword,
-    this.connectionMode = CameraConnectionMode.localOnly,
-    this.directBaseUrl = '',
-    this.localCameraIp = '',
-    this.externalPort,
-    this.autoUpdate,
+    this.sensorKeys = const [],
   });
 
-  bool get usesDynamicDirectory =>
-      connectionMode == CameraConnectionMode.dynamicIdIpOq;
-
-  /// Indique si cette caméra secondaire n'a pas encore le mot de passe
-  /// de référence de la caméra principale et doit être synchronisée dès qu'elle répond.
-  bool needsPasswordSync(String primaryAdminPassword) =>
-      primaryAdminPassword.isNotEmpty &&
-      adminPassword != primaryAdminPassword;
-
-  /// Indique si le paramètre mises à jour automatiques de cette caméra secondaire
-  /// diffère de celui de la caméra principale et doit être synchronisé.
-  bool needsAutoUpdateSync(bool? primaryAutoUpdate) =>
-      primaryAutoUpdate != null && autoUpdate != primaryAutoUpdate;
-
-  String get normalizedServerId => IpResolverClient.normalizeServerId(serverId);
-
-  String get knownLocalCameraIp {
-    final stored = IpResolverClient.extractCleanHost(localCameraIp);
-    if (stored.isNotEmpty) return stored;
-    if (connectionMode == CameraConnectionMode.localOnly &&
-        directBaseUrl.trim().isNotEmpty) {
-      return IpResolverClient.extractCleanHost(directBaseUrl);
+  factory RoomGroup.fromJson(Map<String, dynamic> json) {
+    final id = json['id']?.toString().trim() ?? '';
+    final name = json['name']?.toString().trim() ?? '';
+    final rawKeys = json['sensor_keys'];
+    final keys = <String>[];
+    if (rawKeys is List) {
+      for (final item in rawKeys) {
+        final k = item?.toString().trim() ?? '';
+        if (k.isNotEmpty && !keys.contains(k)) {
+          keys.add(k);
+        }
+      }
     }
-    return '';
+    return RoomGroup(
+      id: id,
+      name: name,
+      sensorKeys: List<String>.unmodifiable(keys),
+    );
   }
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
-        'serverId': normalizedServerId,
-        'adminPassword': adminPassword,
-        'connectionMode': connectionMode.storageValue,
-        'directBaseUrl': directBaseUrl.trim(),
-        'localCameraIp': knownLocalCameraIp,
-        if (externalPort != null) 'externalPort': externalPort,
-        if (autoUpdate != null) 'autoUpdate': autoUpdate,
+        'sensor_keys': sensorKeys,
       };
 
-  factory SecondaryCameraConfig.fromJson(Map<String, dynamic> json) {
-    final rawServerId = json['serverId']?.toString() ?? '';
-    final normalizedId = IpResolverClient.normalizeServerId(rawServerId);
-    final rawId = json['id']?.toString().trim() ?? '';
-    return SecondaryCameraConfig(
-      id: rawId.isNotEmpty ? rawId : normalizedId,
-      name: (json['name']?.toString().trim().isNotEmpty == true)
-          ? json['name'].toString().trim()
-          : 'Caméra secondaire',
-      serverId: normalizedId,
-      adminPassword: json['adminPassword']?.toString() ?? '',
-      connectionMode:
-          CameraConnectionMode.fromStorage(json['connectionMode']?.toString()),
-      directBaseUrl: json['directBaseUrl']?.toString() ?? '',
-      localCameraIp: json['localCameraIp']?.toString() ?? '',
-      externalPort: (json['externalPort'] as num?)?.toInt(),
-      autoUpdate:
-          json['autoUpdate'] is bool ? json['autoUpdate'] as bool : null,
-    );
-  }
-
-  SecondaryCameraConfig copyWith({
+  RoomGroup copyWith({
     String? id,
     String? name,
-    String? serverId,
-    String? adminPassword,
-    CameraConnectionMode? connectionMode,
-    String? directBaseUrl,
-    String? localCameraIp,
-    int? externalPort,
-    bool? autoUpdate,
+    List<String>? sensorKeys,
   }) {
-    return SecondaryCameraConfig(
+    return RoomGroup(
       id: id ?? this.id,
       name: name ?? this.name,
-      serverId: serverId ?? this.serverId,
-      adminPassword: adminPassword ?? this.adminPassword,
-      connectionMode: connectionMode ?? this.connectionMode,
-      directBaseUrl: directBaseUrl ?? this.directBaseUrl,
-      localCameraIp: localCameraIp ?? this.localCameraIp,
-      externalPort: externalPort ?? this.externalPort,
-      autoUpdate: autoUpdate ?? this.autoUpdate,
+      sensorKeys: sensorKeys != null
+          ? List<String>.unmodifiable(sensorKeys)
+          : this.sensorKeys,
     );
   }
 }
 
 class AppSettings {
-  final String serverId;
+  static const String primaryCameraPortKey = '__primary__';
+
   final String adminPassword;
   final bool backgroundMonitoring;
-  final CameraConnectionMode connectionMode;
-  final String directBaseUrl;
   final String localCameraIp;
-  final bool? autoUpdate;
-  final List<SecondaryCameraConfig> secondaryCameras;
+  final bool internetAccessEnabled;
+  final InternetAccessMode internetAccessMode;
+  final String fixedPublicIp;
+  final String domainName;
+  final String dynamicPublicIp;
+  final Map<String, int> cameraExternalPorts;
+  final List<RoomGroup> rooms;
 
   const AppSettings({
-    required this.serverId,
     required this.adminPassword,
     this.backgroundMonitoring = true,
-    this.connectionMode = CameraConnectionMode.dynamicIdIpOq,
-    this.directBaseUrl = '',
     this.localCameraIp = '',
-    this.autoUpdate,
-    this.secondaryCameras = const [],
+    this.internetAccessEnabled = false,
+    this.internetAccessMode = InternetAccessMode.fixedPublicIp,
+    this.fixedPublicIp = '',
+    this.domainName = '',
+    this.dynamicPublicIp = '',
+    this.cameraExternalPorts = const {},
+    this.rooms = const [],
   });
 
   const AppSettings.empty()
-      : serverId = '',
-        adminPassword = '',
+      : adminPassword = '',
         backgroundMonitoring = true,
-        connectionMode = CameraConnectionMode.dynamicIdIpOq,
-        directBaseUrl = '',
         localCameraIp = '',
-        autoUpdate = null,
-        secondaryCameras = const [];
+        internetAccessEnabled = false,
+        internetAccessMode = InternetAccessMode.fixedPublicIp,
+        fixedPublicIp = '',
+        domainName = '',
+        dynamicPublicIp = '',
+        cameraExternalPorts = const {},
+        rooms = const [];
 
-  bool get usesDynamicDirectory =>
-      connectionMode == CameraConnectionMode.dynamicIdIpOq;
+  /// Indique si le mécanisme de mise à jour automatique de l'IP publique est actif.
+  bool get usesDynamicPublicIp =>
+      internetAccessEnabled &&
+      internetAccessMode == InternetAccessMode.dynamicPublicIp;
 
-  bool get hasDynamicPublicIpCamera =>
-      usesDynamicDirectory ||
-      secondaryCameras.any((c) => c.usesDynamicDirectory);
+  /// IP locale nettoyée de la caméra principale (sans schéma ni port).
+  String get knownLocalCameraIp =>
+      IpResolverClient.extractCleanHost(localCameraIp);
 
-  bool get isConfigured => directBaseUrl.trim().isNotEmpty;
-
-  String get normalizedServerId => IpResolverClient.normalizeServerId(serverId);
-
-  /// Retourne l'IP locale connue de la caméra (si enregistrée ou issue du mode local).
-  String get knownLocalCameraIp {
-    final stored = IpResolverClient.extractCleanHost(localCameraIp);
-    if (stored.isNotEmpty) return stored;
-    if (connectionMode == CameraConnectionMode.localOnly &&
-        directBaseUrl.trim().isNotEmpty) {
-      return IpResolverClient.extractCleanHost(directBaseUrl);
-    }
-    return '';
+  /// URL locale obligatoire de la caméra principale (`http://<IP LOCALE>`).
+  String get primaryLocalBaseUrl {
+    final ip = knownLocalCameraIp;
+    if (ip.isEmpty) return '';
+    return IpResolverClient.buildLocalCameraBaseUrl(ip);
   }
 
-  bool get hasPendingSecondaryPasswordSync =>
-      adminPassword.isNotEmpty &&
-      secondaryCameras.any((c) => c.needsPasswordSync(adminPassword));
+  /// Indique si la caméra principale est associée (IP locale configurée).
+  bool get isConfigured => knownLocalCameraIp.isNotEmpty;
 
-  bool get hasPendingSecondaryAutoUpdateSync =>
-      autoUpdate != null &&
-      secondaryCameras.any((c) => c.needsAutoUpdateSync(autoUpdate));
+  /// Hôte public actif (IP fixe, nom de domaine ou IP dynamique) si l'accès
+  /// depuis Internet est activé et la valeur valide ; chaîne vide sinon.
+  String get activePublicHost {
+    if (!internetAccessEnabled) return '';
+    return switch (internetAccessMode) {
+      InternetAccessMode.fixedPublicIp =>
+        IpResolverClient.isValidIpAddress(fixedPublicIp)
+            ? IpResolverClient.extractCleanHost(fixedPublicIp)
+            : '',
+      InternetAccessMode.domainName =>
+        IpResolverClient.isValidDomainName(domainName)
+            ? IpResolverClient.extractCleanHost(domainName)
+            : '',
+      InternetAccessMode.dynamicPublicIp =>
+        IpResolverClient.isValidIpv4Address(dynamicPublicIp)
+            ? IpResolverClient.extractCleanHost(dynamicPublicIp)
+            : '',
+    };
+  }
 
-  bool get hasPendingSecondarySync =>
-      hasPendingSecondaryPasswordSync || hasPendingSecondaryAutoUpdateSync;
+  /// Indique si une URL publique exploitable est configurée.
+  bool get hasValidPublicUrl => activePublicHost.isNotEmpty;
 
-  /// Retourne le premier port externe libre après 8353 (8354, 8355, ...).
-  /// Le port 8353 est toujours réservé à la caméra principale.
-  int nextAvailableSecondaryExternalPort() {
-    final usedPorts = <int>{IpResolverClient.openQiaraPort};
+  /// Port externe attribué à la caméra principale (8353 par défaut).
+  int get primaryExternalPort {
+    final custom = cameraExternalPorts[primaryCameraPortKey];
+    if (custom != null && custom >= 1 && custom <= 65535) {
+      return custom;
+    }
+    return IpResolverClient.openQiaraPort;
+  }
+
+  /// Calcule les ports externes attribués à chaque caméra secondaire :
+  /// par défaut incrémenté à partir du port principal (8354, 8355, ...),
+  /// tout en respectant les ports personnalisés valides et sans doublon.
+  Map<String, int> resolveSecondaryExternalPorts(
+    List<Sensor> secondaryCameras,
+  ) {
+    final assigned = <String, int>{};
+    final usedPorts = <int>{primaryExternalPort};
+
     for (final cam in secondaryCameras) {
-      if (cam.externalPort != null &&
-          cam.externalPort! > IpResolverClient.openQiaraPort) {
-        usedPorts.add(cam.externalPort!);
+      final key = cam.sensorKey;
+      final custom = cameraExternalPorts[key];
+      if (custom != null &&
+          custom >= 1 &&
+          custom <= 65535 &&
+          !usedPorts.contains(custom)) {
+        assigned[key] = custom;
+        usedPorts.add(custom);
       }
     }
-    var candidate = IpResolverClient.openQiaraPort + 1;
-    while (usedPorts.contains(candidate)) {
-      candidate++;
-    }
-    return candidate;
-  }
 
-  /// Génère le prochain nom par défaut disponible pour une caméra secondaire (`Caméra 2`, `Caméra 3`, ...).
-  String nextSecondaryCameraDefaultName() {
-    final existingNames = secondaryCameras
-        .map((c) => c.name.trim().toLowerCase())
-        .toSet();
-    var index = 2;
-    while (existingNames.contains('caméra $index')) {
-      index++;
-    }
-    return 'Caméra $index';
-  }
+    var nextPort = primaryExternalPort + 1;
+    if (nextPort > 65535) nextPort = IpResolverClient.openQiaraPort + 1;
 
-  /// Ensemble des identifiants normalisés déjà associés.
-  Set<String> associatedServerIds({bool includePrimary = true}) {
-    final ids = <String>{};
-    if (includePrimary && normalizedServerId.isNotEmpty) {
-      ids.add(normalizedServerId);
-    }
     for (final cam in secondaryCameras) {
-      if (cam.normalizedServerId.isNotEmpty) {
-        ids.add(cam.normalizedServerId);
+      final key = cam.sensorKey;
+      if (assigned.containsKey(key)) continue;
+      while (usedPorts.contains(nextPort) && nextPort < 65535) {
+        nextPort++;
       }
+      assigned[key] = nextPort;
+      usedPorts.add(nextPort);
+      nextPort++;
     }
-    return ids;
+
+    return assigned;
   }
 
-  /// Ensemble des IPs locales déjà associées.
-  Set<String> associatedLocalIps({bool includePrimary = true}) {
-    final ips = <String>{};
-    if (includePrimary && knownLocalCameraIp.isNotEmpty) {
-      ips.add(knownLocalCameraIp.toLowerCase());
-    }
-    for (final cam in secondaryCameras) {
-      if (cam.knownLocalCameraIp.isNotEmpty) {
-        ips.add(cam.knownLocalCameraIp.toLowerCase());
-      }
-    }
-    return ips;
+  /// Port externe attribué à une caméra secondaire donnée.
+  int externalPortForSecondary(
+    Sensor camera,
+    List<Sensor> secondaryCameras,
+  ) {
+    final map = resolveSecondaryExternalPorts(secondaryCameras);
+    return map[camera.sensorKey] ?? (primaryExternalPort + 1);
+  }
+
+  /// URL publique de la caméra principale (`http://<hôte>:<port>`), ou null si
+  /// l'accès depuis Internet est désactivé ou non défini.
+  String? get primaryPublicBaseUrl {
+    final host = activePublicHost;
+    if (host.isEmpty) return null;
+    return IpResolverClient.buildExternalCameraBaseUrl(
+      host,
+      port: primaryExternalPort,
+    );
+  }
+
+  /// URL effective de la caméra principale utilisée par l'application :
+  /// URL publique si définie, sinon URL locale.
+  String get effectivePrimaryBaseUrl {
+    final pub = primaryPublicBaseUrl;
+    if (pub != null && pub.isNotEmpty) return pub;
+    return primaryLocalBaseUrl;
+  }
+
+  /// URL publique d'une caméra secondaire (`http://<hôte>:<port>`), ou null si
+  /// l'accès depuis Internet est désactivé ou non défini.
+  String? secondaryPublicBaseUrl(
+    Sensor camera,
+    List<Sensor> secondaryCameras,
+  ) {
+    final host = activePublicHost;
+    if (host.isEmpty) return null;
+    final port = externalPortForSecondary(camera, secondaryCameras);
+    return IpResolverClient.buildExternalCameraBaseUrl(host, port: port);
+  }
+
+  /// URL effective d'une caméra secondaire utilisée par l'application :
+  /// URL publique si définie, sinon URL locale.
+  String? effectiveSecondaryBaseUrl(
+    Sensor camera,
+    List<Sensor> secondaryCameras,
+  ) {
+    final pub = secondaryPublicBaseUrl(camera, secondaryCameras);
+    if (pub != null && pub.isNotEmpty) return pub;
+    return camera.localBaseUrl;
+  }
+
+  /// Clé de comparaison stable pour détecter tout changement d'URL ou de port.
+  String get externalPortsSignature {
+    if (cameraExternalPorts.isEmpty) return '';
+    final entries = cameraExternalPorts.entries.toList()
+      ..sort((a, b) => a.key.compareTo(b.key));
+    return entries.map((e) => '${e.key}:${e.value}').join(',');
   }
 
   AppSettings copyWith({
-    String? serverId,
     String? adminPassword,
     bool? backgroundMonitoring,
-    CameraConnectionMode? connectionMode,
-    String? directBaseUrl,
     String? localCameraIp,
-    bool? autoUpdate,
-    List<SecondaryCameraConfig>? secondaryCameras,
+    bool? internetAccessEnabled,
+    InternetAccessMode? internetAccessMode,
+    String? fixedPublicIp,
+    String? domainName,
+    String? dynamicPublicIp,
+    Map<String, int>? cameraExternalPorts,
+    List<RoomGroup>? rooms,
   }) {
     return AppSettings(
-      serverId: serverId ?? this.serverId,
       adminPassword: adminPassword ?? this.adminPassword,
       backgroundMonitoring: backgroundMonitoring ?? this.backgroundMonitoring,
-      connectionMode: connectionMode ?? this.connectionMode,
-      directBaseUrl: directBaseUrl ?? this.directBaseUrl,
       localCameraIp: localCameraIp ?? this.localCameraIp,
-      autoUpdate: autoUpdate ?? this.autoUpdate,
-      secondaryCameras: secondaryCameras ?? this.secondaryCameras,
+      internetAccessEnabled:
+          internetAccessEnabled ?? this.internetAccessEnabled,
+      internetAccessMode: internetAccessMode ?? this.internetAccessMode,
+      fixedPublicIp: fixedPublicIp ?? this.fixedPublicIp,
+      domainName: domainName ?? this.domainName,
+      dynamicPublicIp: dynamicPublicIp ?? this.dynamicPublicIp,
+      cameraExternalPorts: cameraExternalPorts != null
+          ? Map<String, int>.unmodifiable(cameraExternalPorts)
+          : this.cameraExternalPorts,
+      rooms: rooms != null ? List<RoomGroup>.unmodifiable(rooms) : this.rooms,
     );
   }
 }

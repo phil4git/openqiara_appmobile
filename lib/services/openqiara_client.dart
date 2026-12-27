@@ -68,12 +68,15 @@ class OpenQiaraClient {
         .toList();
   }
 
-  /// PUT /api/v1/sensors/{id} : met à jour label, night_allowed et/ou instant
+  /// PUT /api/v1/sensors/{id} : met à jour label, night_allowed et/ou instant.
+  /// Utilise un délai de réception étendu (30 s par défaut) car la synchronisation
+  /// côté centrale/caméra satellite (radio, HomeKit, flash) peut dépasser 10 s.
   Future<void> updateSensor(
     dynamic sensorId, {
     String? label,
     bool? nightAllowed,
     bool? instant,
+    Duration receiveTimeout = const Duration(seconds: 30),
   }) async {
     final body = <String, dynamic>{
       if (label != null) 'label': label,
@@ -81,7 +84,11 @@ class OpenQiaraClient {
       if (instant != null) 'instant': instant,
     };
     if (body.isEmpty) return;
-    await _dio.put('/api/v1/sensors/$sensorId', data: body);
+    await _dio.put(
+      '/api/v1/sensors/$sensorId',
+      data: body,
+      options: Options(receiveTimeout: receiveTimeout),
+    );
   }
 
   /// DELETE /api/v1/sensors/{id} : retire le capteur de la centrale
@@ -96,15 +103,29 @@ class OpenQiaraClient {
     );
   }
 
-  Future<void> startCameraStream() async {
-    await _dio.post('/api/v1/commands/stream/start');
+  /// POST /api/v1/commands/stream/start : ouvre le cache et relance HLS.
+  /// Retourne le chemin relatif de la playlist HLS (variante 720p en priorité).
+  Future<String> startCameraStream() async {
+    final res = await _dio.post('/api/v1/commands/stream/start');
+    if (res.data is Map) {
+      final map = res.data as Map;
+      final hls720 = map['720']?.toString().trim();
+      if (hls720 != null && hls720.isNotEmpty) return hls720;
+      final hls = map['hls']?.toString().trim();
+      if (hls != null && hls.isNotEmpty) return hls;
+    }
+    return '/stream/720p/HLS_TEST.m3u8';
   }
 
-  /// POST /api/v1/commands/shutter : ouvre ou ferme le cache objectif
-  Future<bool> setShutter({required bool open}) async {
+  /// POST /api/v1/commands/shutter : ouvre ou ferme le cache objectif.
+  /// Lorsque [sensorId] est précisé, l'ordre est relayé par radio à la caméra satellite.
+  Future<bool> setShutter({required bool open, dynamic sensorId}) async {
     final res = await _dio.post(
       '/api/v1/commands/shutter',
-      data: {'open': open},
+      data: {
+        'open': open,
+        if (sensorId != null) 'sensor_id': sensorId,
+      },
     );
     if (res.data is Map && (res.data as Map)['open'] is bool) {
       return (res.data as Map)['open'] as bool;

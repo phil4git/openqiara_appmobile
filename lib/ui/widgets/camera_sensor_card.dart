@@ -5,18 +5,32 @@ import '../../services/openqiara_client.dart';
 
 class CameraSensorCard extends StatefulWidget {
   final CameraSensorState camera;
+  final String title;
+  final String subtitle;
+  final String? detectionLabel;
+  final bool? isAlert;
+  final bool? reachable;
   final Future<void> Function(bool allowed)? onToggleNightAllowed;
   final Future<void> Function(bool manual)? onToggleManualShutter;
   final Future<void> Function()? onOpenShutter;
   final Future<void> Function()? onCloseShutter;
+  final Future<void> Function(String newLabel)? onRename;
+  final Future<void> Function()? onDelete;
 
   const CameraSensorCard({
     super.key,
     required this.camera,
+    this.title = 'Caméra',
+    this.subtitle = 'Détecteur de mouvement',
+    this.detectionLabel,
+    this.isAlert,
+    this.reachable,
     required this.onToggleNightAllowed,
     this.onToggleManualShutter,
     this.onOpenShutter,
     this.onCloseShutter,
+    this.onRename,
+    this.onDelete,
   });
 
   @override
@@ -49,6 +63,47 @@ class _CameraSensorCardState extends State<CameraSensorCard> {
     }
   }
 
+  Future<void> _showRenameDialog() async {
+    final onRename = widget.onRename;
+    if (onRename == null) return;
+    final result = await showDialog<String>(
+      context: context,
+      builder: (_) => _RenameCameraSensorDialog(initialLabel: widget.title),
+    );
+    if (result == null || result.isEmpty || result == widget.title) return;
+    await _runAction(() => onRename(result));
+  }
+
+  Future<void> _showDeleteDialog() async {
+    final onDelete = widget.onDelete;
+    if (onDelete == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Supprimer la caméra ?'),
+        content: Text(
+          'Voulez-vous vraiment retirer « ${widget.title} » de la centrale OpenQiara ?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Annuler'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Supprimer'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await _runAction(onDelete);
+  }
+
   @override
   Widget build(BuildContext context) {
     final cam = widget.camera;
@@ -65,6 +120,10 @@ class _CameraSensorCardState extends State<CameraSensorCard> {
     final buttonBg = isDark ? const Color(0xFF151822) : null;
     final buttonBorderColor =
         isDark ? const Color(0xFF2B3143) : scheme.outlineVariant;
+
+    final effectiveDetectionLabel = widget.detectionLabel ?? cam.motionLabel;
+    final effectiveAlert = widget.isAlert ?? (cam.motion == true);
+    final isUnreachable = widget.reachable == false;
 
     final canEditNight =
         !_busy && widget.onToggleNightAllowed != null && !cam.isManualShutter;
@@ -108,7 +167,7 @@ class _CameraSensorCardState extends State<CameraSensorCard> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Caméra',
+                          widget.title,
                           style: theme.textTheme.titleSmall?.copyWith(
                             fontWeight: FontWeight.w700,
                           ),
@@ -116,7 +175,7 @@ class _CameraSensorCardState extends State<CameraSensorCard> {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          'Détecteur de mouvement',
+                          widget.subtitle,
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: scheme.onSurfaceVariant,
                           ),
@@ -139,10 +198,10 @@ class _CameraSensorCardState extends State<CameraSensorCard> {
                           borderRadius: BorderRadius.circular(8),
                         ),
                         child: Text(
-                          cam.motionLabel,
+                          effectiveDetectionLabel,
                           style: theme.textTheme.labelSmall?.copyWith(
                             fontWeight: FontWeight.w700,
-                            color: cam.motion == true
+                            color: effectiveAlert
                                 ? Colors.orangeAccent
                                 : scheme.onSurface,
                           ),
@@ -166,6 +225,17 @@ class _CameraSensorCardState extends State<CameraSensorCard> {
                           ),
                         ),
                       ),
+                      if (isUnreachable) ...[
+                        const SizedBox(height: 4),
+                        const Text(
+                          'Injoignable',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFFF27474),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                   const SizedBox(width: 4),
@@ -207,7 +277,9 @@ class _CameraSensorCardState extends State<CameraSensorCard> {
                         _runAction(() => widget.onToggleManualShutter!(next)),
                   ),
                   const SizedBox(height: 12),
-                  Row(
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 8,
                     children: [
                       OutlinedButton(
                         onPressed: canManualOpen
@@ -232,7 +304,6 @@ class _CameraSensorCardState extends State<CameraSensorCard> {
                           style: TextStyle(fontWeight: FontWeight.w700),
                         ),
                       ),
-                      const SizedBox(width: 10),
                       OutlinedButton(
                         onPressed: canManualClose
                             ? () => _runAction(widget.onCloseShutter!)
@@ -256,6 +327,44 @@ class _CameraSensorCardState extends State<CameraSensorCard> {
                           style: TextStyle(fontWeight: FontWeight.w700),
                         ),
                       ),
+                      if (widget.onRename != null)
+                        OutlinedButton(
+                          onPressed: _busy ? null : _showRenameDialog,
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(0, 40),
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                            backgroundColor: buttonBg,
+                            foregroundColor: scheme.primary,
+                            side: BorderSide(color: buttonBorderColor),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                          ),
+                          child: const Text(
+                            'Renommer',
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      if (widget.onDelete != null)
+                        OutlinedButton(
+                          onPressed: _busy ? null : _showDeleteDialog,
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(0, 40),
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                            backgroundColor: buttonBg,
+                            foregroundColor: isDark
+                                ? const Color(0xFFF27474)
+                                : scheme.error,
+                            side: BorderSide(color: buttonBorderColor),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                          ),
+                          child: const Text(
+                            'Supprimer',
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
                     ],
                   ),
                 ],
@@ -264,6 +373,59 @@ class _CameraSensorCardState extends State<CameraSensorCard> {
           ],
         ],
       ),
+    );
+  }
+}
+
+class _RenameCameraSensorDialog extends StatefulWidget {
+  final String initialLabel;
+
+  const _RenameCameraSensorDialog({required this.initialLabel});
+
+  @override
+  State<_RenameCameraSensorDialog> createState() =>
+      _RenameCameraSensorDialogState();
+}
+
+class _RenameCameraSensorDialogState extends State<_RenameCameraSensorDialog> {
+  late final TextEditingController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialLabel);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Renommer la caméra'),
+      content: TextField(
+        controller: _ctrl,
+        autofocus: true,
+        decoration: const InputDecoration(
+          labelText: 'Nom de la caméra',
+          hintText: 'Ex. Salon',
+          border: OutlineInputBorder(),
+        ),
+        onSubmitted: (val) => Navigator.of(context).pop(val.trim()),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Annuler'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_ctrl.text.trim()),
+          child: const Text('Enregistrer'),
+        ),
+      ],
     );
   }
 }

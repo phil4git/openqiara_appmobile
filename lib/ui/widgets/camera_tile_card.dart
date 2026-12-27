@@ -26,17 +26,15 @@ class CameraTileCard extends StatelessWidget {
   final VideoController? activeVideoController;
   final bool isPlaying;
   final bool isLoadingStream;
+  final int countdownSeconds;
   final bool actionInProgress;
   final bool upsideDown;
   final bool upsideDownBusy;
   final Future<void> Function(bool value)? onToggleUpsideDown;
-  final VoidCallback? onRenamePressed;
-  final VoidCallback? onDeletePressed;
-  final Future<void> Function() onPlay;
-  final Future<void> Function() onStop;
+  final Future<void> Function()? onPlay;
+  final Future<void> Function()? onStop;
   final VoidCallback? onFullscreen;
   final String? footerHint;
-  final List<Widget> extraActions;
 
   const CameraTileCard({
     super.key,
@@ -48,17 +46,15 @@ class CameraTileCard extends StatelessWidget {
     required this.activeVideoController,
     this.isPlaying = false,
     this.isLoadingStream = false,
+    this.countdownSeconds = 6,
     required this.actionInProgress,
     this.upsideDown = false,
     this.upsideDownBusy = false,
     this.onToggleUpsideDown,
-    this.onRenamePressed,
-    this.onDeletePressed,
     required this.onPlay,
     required this.onStop,
     this.onFullscreen,
     this.footerHint,
-    this.extraActions = const [],
   });
 
   @override
@@ -88,6 +84,15 @@ class CameraTileCard extends StatelessWidget {
       CameraTileConnectionStatus.unconfigured =>
         scheme.onSurfaceVariant,
     };
+
+    final canPlay =
+        onPlay != null && !actionInProgress && !isPlaying && !isLoadingStream;
+    final canStop = onStop != null && !actionInProgress;
+    final canFlip = onToggleUpsideDown != null &&
+        !actionInProgress &&
+        !upsideDownBusy &&
+        !isPlaying &&
+        !isLoadingStream;
 
     return Card(
       margin: EdgeInsets.zero,
@@ -195,10 +200,11 @@ class CameraTileCard extends StatelessWidget {
                               child: AnimatedSwitcher(
                                 duration: const Duration(milliseconds: 200),
                                 child: isLoadingStream
-                                    ? const CameraStartupCountdown(
-                                        key: ValueKey(
+                                    ? CameraStartupCountdown(
+                                        key: const ValueKey(
                                           'camera_startup_countdown',
                                         ),
+                                        countdownSeconds: countdownSeconds,
                                       )
                                     : const SizedBox.shrink(
                                         key: ValueKey('camera_startup_idle'),
@@ -227,19 +233,14 @@ class CameraTileCard extends StatelessWidget {
                     children: [
                       Expanded(
                         child: OutlinedButton.icon(
-                          onPressed: (actionInProgress ||
-                                  isPlaying ||
-                                  isLoadingStream)
-                              ? null
-                              : onPlay,
+                          onPressed: canPlay ? onPlay : null,
                           style: OutlinedButton.styleFrom(
                             minimumSize: const Size(0, 46),
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
                             backgroundColor: buttonBg,
                             foregroundColor: scheme.primary,
                             side: BorderSide(
-                              color: (!actionInProgress &&
-                                      !isPlaying &&
-                                      !isLoadingStream)
+                              color: canPlay
                                   ? buttonBorderColor
                                   : buttonBorderColor.withValues(alpha: 0.4),
                             ),
@@ -247,23 +248,28 @@ class CameraTileCard extends StatelessWidget {
                               borderRadius: BorderRadius.circular(10),
                             ),
                           ),
-                          icon: const Icon(Icons.play_arrow_rounded),
-                          label: const Text(
-                            'Lire',
-                            style: TextStyle(fontWeight: FontWeight.w700),
+                          icon: const Icon(Icons.play_arrow_rounded, size: 20),
+                          label: const FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              'Lire',
+                              maxLines: 1,
+                              style: TextStyle(fontWeight: FontWeight.w700),
+                            ),
                           ),
                         ),
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: 8),
                       Expanded(
                         child: OutlinedButton.icon(
-                          onPressed: actionInProgress ? null : onStop,
+                          onPressed: canStop ? onStop : null,
                           style: OutlinedButton.styleFrom(
                             minimumSize: const Size(0, 46),
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
                             backgroundColor: buttonBg,
                             foregroundColor: scheme.primary,
                             side: BorderSide(
-                              color: !actionInProgress
+                              color: canStop
                                   ? buttonBorderColor
                                   : buttonBorderColor.withValues(alpha: 0.4),
                             ),
@@ -271,11 +277,29 @@ class CameraTileCard extends StatelessWidget {
                               borderRadius: BorderRadius.circular(10),
                             ),
                           ),
-                          icon: const Icon(Icons.stop_rounded),
-                          label: const Text(
-                            'Stop',
-                            style: TextStyle(fontWeight: FontWeight.w700),
+                          icon: const Icon(Icons.stop_rounded, size: 20),
+                          label: const FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              'Stop',
+                              maxLines: 1,
+                              style: TextStyle(fontWeight: FontWeight.w700),
+                            ),
                           ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _UpsideDownToggleButton(
+                          value: upsideDown,
+                          enabled: canFlip,
+                          backgroundColor: buttonBg,
+                          borderColor: buttonBorderColor,
+                          onPressed: () {
+                            if (onToggleUpsideDown != null) {
+                              onToggleUpsideDown!(!upsideDown);
+                            }
+                          },
                         ),
                       ),
                     ],
@@ -287,109 +311,6 @@ class CameraTileCard extends StatelessWidget {
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: scheme.onSurfaceVariant,
                       ),
-                    ),
-                  ],
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _UpsideDownToggleButton(
-                          value: upsideDown,
-                          enabled: onToggleUpsideDown != null &&
-                              !actionInProgress &&
-                              !upsideDownBusy &&
-                              !isPlaying &&
-                              !isLoadingStream,
-                          backgroundColor: buttonBg,
-                          borderColor: buttonBorderColor,
-                          onPressed: () {
-                            if (onToggleUpsideDown != null) {
-                              onToggleUpsideDown!(!upsideDown);
-                            }
-                          },
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: OutlinedButton(
-                          onPressed: (onRenamePressed == null ||
-                                  actionInProgress ||
-                                  isPlaying ||
-                                  isLoadingStream)
-                              ? null
-                              : onRenamePressed,
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(0, 40),
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                            backgroundColor: buttonBg,
-                            foregroundColor: scheme.primary,
-                            side: BorderSide(
-                              color: (onRenamePressed != null &&
-                                      !actionInProgress &&
-                                      !isPlaying &&
-                                      !isLoadingStream)
-                                  ? buttonBorderColor
-                                  : buttonBorderColor.withValues(alpha: 0.4),
-                            ),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                          ),
-                          child: const FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Text(
-                              'Renommer',
-                              maxLines: 1,
-                              style: TextStyle(fontWeight: FontWeight.w700),
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: OutlinedButton(
-                          onPressed: (onDeletePressed == null ||
-                                  actionInProgress ||
-                                  isPlaying ||
-                                  isLoadingStream)
-                              ? null
-                              : onDeletePressed,
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(0, 40),
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                            backgroundColor: buttonBg,
-                            foregroundColor:
-                                isDark ? const Color(0xFFF27474) : scheme.error,
-                            side: BorderSide(
-                              color: (onDeletePressed != null &&
-                                      !actionInProgress &&
-                                      !isPlaying &&
-                                      !isLoadingStream)
-                                  ? buttonBorderColor
-                                  : buttonBorderColor.withValues(alpha: 0.4),
-                            ),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                          ),
-                          child: const FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Text(
-                              'Supprimer',
-                              maxLines: 1,
-                              style: TextStyle(fontWeight: FontWeight.w700),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (extraActions.isNotEmpty) ...[
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: extraActions,
                     ),
                   ],
                 ],
@@ -438,7 +359,7 @@ class _UpsideDownToggleButton extends StatelessWidget {
             key: const ValueKey('camera_upside_down_button'),
             onPressed: enabled ? onPressed : null,
             style: FilledButton.styleFrom(
-              minimumSize: const Size(0, 40),
+              minimumSize: const Size(0, 46),
               padding: const EdgeInsets.symmetric(horizontal: 6),
               backgroundColor: scheme.primary,
               foregroundColor: scheme.onPrimary,
@@ -456,7 +377,7 @@ class _UpsideDownToggleButton extends StatelessWidget {
             key: const ValueKey('camera_upside_down_button'),
             onPressed: enabled ? onPressed : null,
             style: OutlinedButton.styleFrom(
-              minimumSize: const Size(0, 40),
+              minimumSize: const Size(0, 46),
               padding: const EdgeInsets.symmetric(horizontal: 6),
               backgroundColor: backgroundColor,
               foregroundColor: scheme.primary,

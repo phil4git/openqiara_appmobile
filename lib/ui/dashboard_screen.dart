@@ -6,8 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import '../models/app_settings.dart';
+import '../models/openqiara_models.dart';
 import '../providers/app_providers.dart';
-import '../services/ip_resolver_client.dart';
 import '../services/openqiara_client.dart';
 import 'fullscreen_camera_screen.dart';
 import 'sensor_pairing_screen.dart';
@@ -16,7 +16,7 @@ import 'widgets/alarm_card.dart';
 import 'widgets/camera_sensor_card.dart';
 import 'widgets/camera_tile_card.dart';
 import 'widgets/keypad_codes_card.dart';
-import 'widgets/secondary_camera_card.dart';
+import 'widgets/room_group_section.dart';
 import 'widgets/sensor_card.dart';
 
 /// Détermine si `media_kit` a décodé et commencé à afficher la première image
@@ -52,9 +52,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
   final List<StreamSubscription<dynamic>> _playerSubs = [];
   final Map<String, bool> _secondaryReachable = {};
   final Map<String, bool> _secondaryUpsideDown = {};
+  final Map<String, bool> _secondaryManualShutter = {};
   final Set<String> _upsideDownBusyIds = {};
-  Timer? _passwordSyncTimer;
-  bool _passwordSyncInProgress = false;
   Timer? _dynamicPublicIpTimer;
   bool _dynamicPublicIpCheckInProgress = false;
   bool _wasPlayingBeforeBackground = false;
@@ -93,11 +92,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
       final loaded = ref.read(settingsProvider).valueOrNull;
       if (loaded != null) {
         _maybeLaunchAssociationOnStartup(loaded);
-        _updatePasswordSyncSchedule(loaded);
         _updateDynamicPublicIpSchedule(loaded);
       }
     });
   }
+
+  List<Sensor> _secondaryCameraSensors(List<Sensor> sensors) =>
+      sensors.where((s) => s.isCamera).toList();
 
   void _maybeLaunchAssociationOnStartup(AppSettings settings) {
     if (_startupAssociationChecked) return;
@@ -110,27 +111,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
         context,
         adminPassword: settings.adminPassword,
         initialLocalIp: settings.knownLocalCameraIp,
-        externalPort: IpResolverClient.openQiaraPort,
-        primaryServerId: settings.serverId,
-        primaryLocalIp: settings.knownLocalCameraIp,
-        secondaryServerIds: settings.associatedServerIds(includePrimary: false),
-        secondaryLocalIps: settings.associatedLocalIps(includePrimary: false),
       );
       if (result == null || !mounted) return;
       final current = ref.read(settingsProvider).valueOrNull ?? settings;
       await ref.read(settingsProvider.notifier).updateSettings(
             current.copyWith(
-              serverId: result.serverId,
               adminPassword: result.adminPassword,
-              connectionMode: result.connectionMode,
-              directBaseUrl: result.directBaseUrl,
               localCameraIp: result.localCameraIp,
             ),
           );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Association à la caméra OpenQiara terminée.'),
+          content: Text('Association à la caméra principale terminée.'),
         ),
       );
     });
@@ -142,7 +135,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
       unawaited(sub.cancel());
     }
     _playerSubs.clear();
-    _passwordSyncTimer?.cancel();
     _dynamicPublicIpTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _player.dispose();
@@ -164,7 +156,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
   }
 
   void _updateDynamicPublicIpSchedule(AppSettings settings) {
-    if (!settings.hasDynamicPublicIpCamera) {
+    if (!settings.usesDynamicPublicIp) {
       _dynamicPublicIpTimer?.cancel();
       _dynamicPublicIpTimer = null;
       return;
@@ -182,7 +174,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
   Future<void> _checkDynamicPublicIpIfAtHome() async {
     if (_dynamicPublicIpCheckInProgress || !mounted) return;
     final current = ref.read(settingsProvider).valueOrNull;
-    if (current == null || !current.hasDynamicPublicIpCamera) {
+    if (current == null || !current.usesDynamicPublicIp) {
       _dynamicPublicIpTimer?.cancel();
       _dynamicPublicIpTimer = null;
       return;
@@ -195,41 +187,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
           );
     } finally {
       _dynamicPublicIpCheckInProgress = false;
-    }
-  }
-
-  void _updatePasswordSyncSchedule(AppSettings settings) {
-    if (!settings.hasPendingSecondarySync) {
-      _passwordSyncTimer?.cancel();
-      _passwordSyncTimer = null;
-      return;
-    }
-    _passwordSyncTimer ??= Timer.periodic(
-      const Duration(seconds: 30),
-      (_) => unawaited(_syncPendingSecondaryPasswords()),
-    );
-    unawaited(_syncPendingSecondaryPasswords());
-  }
-
-  Future<void> _syncPendingSecondaryPasswords() async {
-    if (_passwordSyncInProgress || !mounted) return;
-    final current = ref.read(settingsProvider).valueOrNull;
-    if (current == null || !current.hasPendingSecondarySync) {
-      _passwordSyncTimer?.cancel();
-      _passwordSyncTimer = null;
-      return;
-    }
-    _passwordSyncInProgress = true;
-    try {
-      final controller = ref.read(secondaryCameraControllerProvider);
-      final synced = await ref
-          .read(settingsProvider.notifier)
-          .syncPendingSecondarySettings(controller);
-      if (synced > 0 && mounted) {
-        unawaited(_refreshSecondaryReachability(syncPasswordsFirst: false));
-      }
-    } finally {
-      _passwordSyncInProgress = false;
     }
   }
 
@@ -251,60 +208,94 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     };
   }
 
-  CameraTileConnectionStatus _secondaryConnectionStatus(String cameraId) {
-    final reachable = _secondaryReachable[cameraId];
+  CameraTileConnectionStatus _secondaryConnectionStatus(
+    Sensor cam,
+    List<Sensor> secondaryCameras,
+    AppSettings? settings,
+  ) {
+    final effectiveUrl = settings != null
+        ? settings.effectiveSecondaryBaseUrl(cam, secondaryCameras)
+        : cam.localBaseUrl;
+    if (effectiveUrl == null || effectiveUrl.isEmpty) {
+      return CameraTileConnectionStatus.unreachable;
+    }
+    final reachable = _secondaryReachable[cam.sensorKey];
     if (reachable == true) return CameraTileConnectionStatus.connected;
     if (reachable == false) return CameraTileConnectionStatus.unreachable;
+    if (cam.reachable == false) return CameraTileConnectionStatus.unreachable;
     return CameraTileConnectionStatus.connecting;
   }
 
-  Future<void> _refreshSecondaryReachability({
-    bool syncPasswordsFirst = true,
-  }) async {
-    if (syncPasswordsFirst) {
-      await _syncPendingSecondaryPasswords();
-    }
+  String get _currentAdminPassword =>
+      ref.read(settingsProvider).valueOrNull?.adminPassword ?? '';
+
+  Future<void> _refreshSecondaryReachability() async {
+    final cams = _secondaryCameraSensors(ref.read(openQiaraProvider).sensors);
+    if (cams.isEmpty) return;
     final settings = ref.read(settingsProvider).valueOrNull;
-    if (settings == null || settings.secondaryCameras.isEmpty) return;
+    final pwd = settings?.adminPassword ?? '';
     final controller = ref.read(secondaryCameraControllerProvider);
     await Future.wait(
-      settings.secondaryCameras.map((cam) async {
-        final reachable = await controller.checkReachable(cam);
+      cams.map((cam) async {
+        final key = cam.sensorKey;
+        final effectiveUrl = settings != null
+            ? settings.effectiveSecondaryBaseUrl(cam, cams)
+            : cam.localBaseUrl;
+        if (effectiveUrl == null || effectiveUrl.isEmpty) {
+          if (mounted) setState(() => _secondaryReachable[key] = false);
+          return;
+        }
+        final reachable = await controller.checkReachable(
+          cam,
+          adminPassword: pwd,
+          settings: settings,
+          secondaryCameras: cams,
+        );
         bool? upsideDown;
         if (reachable) {
           try {
-            upsideDown = await controller.fetchUpsideDown(cam);
-          } catch (_) {
-            // Optionnel : ne rend pas la caméra injoignable si l'endpoint n'est pas dispo
-          }
+            upsideDown = await controller.fetchUpsideDown(
+              cam,
+              adminPassword: pwd,
+              settings: settings,
+              secondaryCameras: cams,
+            );
+          } catch (_) {}
         }
         if (!mounted) return;
         setState(() {
-          _secondaryReachable[cam.id] = reachable;
-          if (upsideDown != null) {
-            _secondaryUpsideDown[cam.id] = upsideDown;
-          }
+          _secondaryReachable[key] = reachable;
+          if (upsideDown != null) _secondaryUpsideDown[key] = upsideDown;
         });
       }),
     );
   }
 
-  Future<void> _fetchSecondaryUpsideDownIfNeeded(String cameraId) async {
-    if (_secondaryUpsideDown.containsKey(cameraId)) return;
-    final cam = ref
-        .read(settingsProvider)
-        .valueOrNull
-        ?.secondaryCameras
-        .where((c) => c.id == cameraId)
-        .firstOrNull;
-    if (cam == null) return;
+  Future<void> _fetchSecondaryUpsideDownIfNeeded(Sensor cam) async {
+    final key = cam.sensorKey;
+    final settings = ref.read(settingsProvider).valueOrNull;
+    final cams = _secondaryCameraSensors(ref.read(openQiaraProvider).sensors);
+    final effectiveUrl = settings != null
+        ? settings.effectiveSecondaryBaseUrl(cam, cams)
+        : cam.localBaseUrl;
+    if (effectiveUrl == null ||
+        effectiveUrl.isEmpty ||
+        _secondaryUpsideDown.containsKey(key)) {
+      return;
+    }
     try {
-      final upsideDown =
-          await ref.read(secondaryCameraControllerProvider).fetchUpsideDown(cam);
+      final upsideDown = await ref
+          .read(secondaryCameraControllerProvider)
+          .fetchUpsideDown(
+            cam,
+            adminPassword: _currentAdminPassword,
+            settings: settings,
+            secondaryCameras: cams,
+          );
       if (!mounted) return;
       setState(() {
-        _secondaryUpsideDown[cameraId] = upsideDown;
-        _secondaryReachable[cameraId] = true;
+        _secondaryUpsideDown[key] = upsideDown;
+        _secondaryReachable[key] = true;
       });
     } catch (_) {}
   }
@@ -341,78 +332,139 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     }
   }
 
-  Future<void> _toggleSecondaryUpsideDown(
-    SecondaryCameraConfig cam,
-    bool nextValue,
-  ) async {
-    if (_upsideDownBusyIds.contains(cam.id)) return;
-    setState(() => _upsideDownBusyIds.add(cam.id));
+  Future<void> _toggleSecondaryUpsideDown(Sensor cam, bool nextValue) async {
+    final key = cam.sensorKey;
+    final settings = ref.read(settingsProvider).valueOrNull;
+    final cams = _secondaryCameraSensors(ref.read(openQiaraProvider).sensors);
+    final effectiveUrl = settings != null
+        ? settings.effectiveSecondaryBaseUrl(cam, cams)
+        : cam.localBaseUrl;
+    if (_upsideDownBusyIds.contains(key) ||
+        effectiveUrl == null ||
+        effectiveUrl.isEmpty) {
+      return;
+    }
+    setState(() => _upsideDownBusyIds.add(key));
     try {
-      final controller = ref.read(secondaryCameraControllerProvider);
-      var activeCam = cam;
-      final primaryPassword =
-          ref.read(settingsProvider).valueOrNull?.adminPassword ?? '';
-      if (activeCam.needsPasswordSync(primaryPassword)) {
-        final synced = await controller.syncPasswordWithPrimary(
-          activeCam,
-          primaryPassword,
-        );
-        if (synced) {
-          await ref
-              .read(settingsProvider.notifier)
-              .updateSecondaryCameraPassword(activeCam.id, primaryPassword);
-          activeCam = activeCam.copyWith(adminPassword: primaryPassword);
-        }
-      }
-
-      final actual = await controller.setUpsideDown(activeCam, nextValue);
+      final actual = await ref
+          .read(secondaryCameraControllerProvider)
+          .setUpsideDown(
+            cam,
+            nextValue,
+            adminPassword: _currentAdminPassword,
+            settings: settings,
+            secondaryCameras: cams,
+          );
       if (!mounted) return;
       setState(() {
-        _secondaryUpsideDown[activeCam.id] = actual;
-        _secondaryReachable[activeCam.id] = true;
+        _secondaryUpsideDown[key] = actual;
+        _secondaryReachable[key] = true;
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
             actual
-                ? 'Image de « ${activeCam.name} » retournée (180°).'
-                : 'Orientation normale de « ${activeCam.name} » rétablie.',
+                ? 'Image de « ${cam.label} » retournée (180°).'
+                : 'Orientation normale de « ${cam.label} » rétablie.',
           ),
         ),
       );
     } on DioException catch (e) {
       if (!mounted) return;
-      setState(() => _secondaryReachable[cam.id] = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(OpenQiaraClient.formatDioError(e))),
-      );
+      if (e.response?.statusCode == 404) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Le retournement d\'image n\'est pas pris en charge sur cette caméra satellite.',
+            ),
+          ),
+        );
+      } else {
+        setState(() => _secondaryReachable[key] = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(OpenQiaraClient.formatDioError(e))),
+        );
+      }
     } catch (e) {
       if (!mounted) return;
-      setState(() => _secondaryReachable[cam.id] = false);
+      setState(() => _secondaryReachable[key] = false);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Erreur : $e')),
       );
     } finally {
       if (mounted) {
-        setState(() => _upsideDownBusyIds.remove(cam.id));
+        setState(() => _upsideDownBusyIds.remove(key));
       }
     }
   }
 
-  Future<void> _toggleCameraExpanded(String cameraId) async {
+  Future<void> _toggleSecondaryNightAllowed(Sensor cam, bool allowed) async {
+    await ref
+        .read(openQiaraProvider.notifier)
+        .updateSensor(cam.id, nightAllowed: allowed);
+  }
+
+  Future<void> _toggleSecondaryManualShutter(Sensor cam, bool manual) async {
+    if (mounted) {
+      setState(() => _secondaryManualShutter[cam.sensorKey] = manual);
+    }
+  }
+
+  Future<void> _setSecondarySensorShutter(
+    Sensor cam, {
+    required bool open,
+  }) async {
+    final ok = await ref
+        .read(openQiaraProvider.notifier)
+        .setShutter(open: open, sensorId: cam.id);
+    if (!ok) {
+      throw StateError(
+        ref.read(openQiaraProvider).lastMessage ??
+            (open
+                ? 'Échec d\'ouverture du cache objectif.'
+                : 'Échec de fermeture du cache objectif.'),
+      );
+    }
+  }
+
+  Future<void> _deleteSecondarySensor(Sensor cam) async {
+    final key = cam.sensorKey;
+    if (_activeVideoCameraId == key ||
+        _playingCameraId == key ||
+        _loadingCameraId == key ||
+        _expandedCameraId == key) {
+      await _player.stop();
+      _playingCameraId = null;
+      if (_loadingCameraId == key) {
+        _clearCameraLoading();
+      }
+      if (mounted) {
+        setState(() {
+          if (_expandedCameraId == key) _expandedCameraId = _primaryCameraKey;
+          if (_activeVideoCameraId == key) {
+            _activeVideoCameraId = _primaryCameraKey;
+          }
+        });
+      }
+    }
+    _secondaryReachable.remove(key);
+    _secondaryUpsideDown.remove(key);
+    _secondaryManualShutter.remove(key);
+    _upsideDownBusyIds.remove(key);
+    await ref.read(openQiaraProvider.notifier).deleteSensor(cam.id);
+  }
+
+  Future<void> _toggleCameraExpanded(String cameraKey) async {
     if (_cameraActionInProgress) return;
 
-    if (_expandedCameraId == cameraId) {
-      if (_playingCameraId == cameraId) {
-        if (cameraId == _primaryCameraKey) {
+    if (_expandedCameraId == cameraKey) {
+      if (_playingCameraId == cameraKey) {
+        if (cameraKey == _primaryCameraKey) {
           await _stopCamera();
         } else {
-          final cam = ref
-              .read(settingsProvider)
-              .valueOrNull
-              ?.secondaryCameras
-              .where((c) => c.id == cameraId)
-              .firstOrNull;
+          final cam = _secondaryCameraSensors(
+            ref.read(openQiaraProvider).sensors,
+          ).where((c) => c.sensorKey == cameraKey).firstOrNull;
           if (cam != null) {
             await _stopSecondaryCamera(cam);
           } else {
@@ -427,21 +479,26 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
       return;
     }
 
-    if (_playingCameraId != null && _playingCameraId != cameraId) {
+    if (_playingCameraId != null && _playingCameraId != cameraKey) {
       setState(() => _cameraActionInProgress = true);
       try {
-        await _stopOtherCameraIfPlaying(cameraId);
+        await _stopOtherCameraIfPlaying(cameraKey);
       } finally {
         if (mounted) setState(() => _cameraActionInProgress = false);
       }
     }
     if (!mounted) return;
     setState(() {
-      _expandedCameraId = cameraId;
-      _activeVideoCameraId = cameraId;
+      _expandedCameraId = cameraKey;
+      _activeVideoCameraId = cameraKey;
     });
-    if (cameraId != _primaryCameraKey) {
-      unawaited(_fetchSecondaryUpsideDownIfNeeded(cameraId));
+    if (cameraKey != _primaryCameraKey) {
+      final cam = _secondaryCameraSensors(
+        ref.read(openQiaraProvider).sensors,
+      ).where((c) => c.sensorKey == cameraKey).firstOrNull;
+      if (cam != null) {
+        unawaited(_fetchSecondaryUpsideDownIfNeeded(cam));
+      }
     }
   }
 
@@ -480,7 +537,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
           _wasPlayingBeforeBackground = false;
           _player.play();
         }
-        unawaited(_syncPendingSecondaryPasswords());
         unawaited(_checkDynamicPublicIpIfAtHome());
         break;
 
@@ -490,9 +546,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     }
   }
 
-  Future<void> _stopOtherCameraIfPlaying(String nextCameraId) async {
+  Future<void> _stopOtherCameraIfPlaying(String nextCameraKey) async {
     final previousId = _playingCameraId;
-    if (previousId == null || previousId == nextCameraId) return;
+    if (previousId == null || previousId == nextCameraKey) return;
 
     _wasPlayingBeforeBackground = false;
     await _player.stop();
@@ -509,29 +565,31 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
       return;
     }
 
-    final settings = ref.read(settingsProvider).valueOrNull;
-    final prevCam = settings?.secondaryCameras
-        .where((c) => c.id == previousId)
-        .firstOrNull;
+    final prevCam = _secondaryCameraSensors(
+      ref.read(openQiaraProvider).sensors,
+    ).where((c) => c.sensorKey == previousId).firstOrNull;
     if (prevCam != null) {
-      try {
-        await ref.read(secondaryCameraControllerProvider).closeShutter(prevCam);
-        if (mounted) {
-          setState(() => _secondaryReachable[previousId] = true);
-        }
-      } catch (_) {
-        if (mounted) {
-          setState(() => _secondaryReachable[previousId] = false);
-        }
-      }
+      await _closeSecondaryShutterIfAllowed(prevCam);
     }
+  }
+
+  Future<void> _closeSecondaryShutterIfAllowed(Sensor cam) async {
+    final appState = ref.read(openQiaraProvider);
+    if (!appState.camera.shouldCloseShutterOnStop(appState.alarm?.state)) {
+      return;
+    }
+    try {
+      await ref
+          .read(openQiaraProvider.notifier)
+          .setShutter(open: false, sensorId: cam.id);
+    } catch (_) {}
   }
 
   /// Action Lire (caméra principale) : ouvre le cache, relance HLS et lit le flux.
   Future<void> _playCamera() async {
     if (_cameraActionInProgress) return;
     final settings = ref.read(settingsProvider).valueOrNull;
-    final url = ref.read(openQiaraProvider).effectiveStreamUrl;
+    final fallbackUrl = ref.read(openQiaraProvider).effectiveStreamUrl;
     if (settings == null || !settings.isConfigured) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -542,7 +600,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
       }
       return;
     }
-    if (url == null) {
+    if (fallbackUrl == null) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -568,11 +626,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
         if (!mounted) return;
       }
 
-      final started =
+      final hlsUrl =
           await ref.read(openQiaraProvider.notifier).startCameraStream();
 
       if (!mounted) return;
-      if (!started) {
+      if (hlsUrl == null) {
         setState(() {
           _primaryCameraUnreachable = true;
           _clearCameraLoading();
@@ -583,7 +641,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
 
       final headers = OpenQiaraClient.buildAuthHeaders(settings.adminPassword);
       await _player.open(
-        Media(url, httpHeaders: headers.isEmpty ? null : headers),
+        Media(hlsUrl, httpHeaders: headers.isEmpty ? null : headers),
       );
       if (mounted) {
         setState(() {
@@ -639,170 +697,129 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     }
   }
 
-  /// Action Lire (caméra secondaire) : bascule l'unique VideoController sur cette carte,
-  /// ouvre le cache objectif, relance HLS et démarre la lecture.
-  Future<void> _playSecondaryCamera(SecondaryCameraConfig cam) async {
-    if (_cameraActionInProgress) return;
+  /// Action Lire (caméra secondaire satellite) : vérifie la connectivité sur
+  /// son URL effective (publique si accès Internet activé, sinon locale), ouvre
+  /// le clapet via le hub (`POST /api/v1/commands/shutter` avec `sensor_id`),
+  /// puis lit directement `<baseUrl>/stream/index.m3u8` avec le mot de passe admin.
+  Future<void> _playSecondaryCamera(Sensor cam) async {
+    final key = cam.sensorKey;
+    final settings = ref.read(settingsProvider).valueOrNull;
+    final cams = _secondaryCameraSensors(ref.read(openQiaraProvider).sensors);
+    final baseUrl = settings != null
+        ? settings.effectiveSecondaryBaseUrl(cam, cams)
+        : cam.localBaseUrl;
+    if (_cameraActionInProgress || baseUrl == null || baseUrl.isEmpty) return;
     setState(() {
       _cameraActionInProgress = true;
-      _loadingCameraId = cam.id;
+      _loadingCameraId = key;
       _playerOpenRequested = false;
     });
 
     try {
-      await _stopOtherCameraIfPlaying(cam.id);
+      await _stopOtherCameraIfPlaying(key);
       if (!mounted) return;
-      if (_activeVideoCameraId != cam.id) {
-        setState(() => _activeVideoCameraId = cam.id);
+      if (_activeVideoCameraId != key) {
+        setState(() => _activeVideoCameraId = key);
         await WidgetsBinding.instance.endOfFrame;
         if (!mounted) return;
       }
 
-      final controller = ref.read(secondaryCameraControllerProvider);
-      var activeCam = cam;
-      final currentSettings = ref.read(settingsProvider).valueOrNull;
-      final primaryPassword = currentSettings?.adminPassword ?? '';
-      final primaryAutoUpdate =
-          ref.read(openQiaraProvider).autoUpdateEnabled ??
-              currentSettings?.autoUpdate;
-      if (activeCam.needsPasswordSync(primaryPassword)) {
-        final synced =
-            await controller.syncPasswordWithPrimary(activeCam, primaryPassword);
-        if (synced) {
-          await ref
-              .read(settingsProvider.notifier)
-              .updateSecondaryCameraPassword(activeCam.id, primaryPassword);
-          activeCam = activeCam.copyWith(adminPassword: primaryPassword);
-        }
-      }
-      if (activeCam.needsAutoUpdateSync(primaryAutoUpdate)) {
-        final synced = await controller.syncAutoUpdateWithPrimary(
-          activeCam,
-          primaryAutoUpdate!,
-        );
-        if (synced) {
-          await ref
-              .read(settingsProvider.notifier)
-              .updateSecondaryCameraAutoUpdate(activeCam.id, primaryAutoUpdate);
-          activeCam = activeCam.copyWith(autoUpdate: primaryAutoUpdate);
-        }
-      }
-
-      final hlsUrl = await controller.startStream(activeCam);
+      final pwd = _currentAdminPassword;
+      final probeRes = await ref.read(localCameraProbeProvider)(
+        baseUrl,
+        adminPassword: pwd,
+      );
       if (!mounted) return;
+      if (probeRes.authState == CameraAuthProbeState.passwordRequired) {
+        setState(() {
+          _secondaryReachable[key] = false;
+          _clearCameraLoading();
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Authentification refusée par « ${cam.label} ». '
+              'Si vous venez de changer le mot de passe admin, patientez jusqu\'à 1 minute.',
+            ),
+          ),
+        );
+        return;
+      }
 
-      setState(() => _secondaryReachable[activeCam.id] = true);
+      // Ouvre le clapet de la caméra satellite via le hub (ordre radio DomusRF)
+      final shutterOpened = await ref
+          .read(openQiaraProvider.notifier)
+          .setShutter(open: true, sensorId: cam.id);
+      if (!mounted) return;
+      if (!shutterOpened) {
+        setState(_clearCameraLoading);
+        final msg = ref.read(openQiaraProvider).lastMessage;
+        if (msg != null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(msg)),
+          );
+        }
+        return;
+      }
 
-      final headers = OpenQiaraClient.buildAuthHeaders(activeCam.adminPassword);
+      final hlsUrl = ref.read(secondaryCameraControllerProvider).streamUrlFor(
+            cam,
+            settings: settings,
+            secondaryCameras: cams,
+          );
+      setState(() => _secondaryReachable[key] = true);
+
+      final headers = OpenQiaraClient.buildAuthHeaders(pwd);
       await _player.open(
         Media(hlsUrl, httpHeaders: headers.isEmpty ? null : headers),
       );
       if (mounted) {
         setState(() {
-          _playingCameraId = activeCam.id;
+          _playingCameraId = key;
           _playerOpenRequested = true;
         });
         _checkIfFirstFrameReady();
       }
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
         setState(() {
-          _secondaryReachable[cam.id] = false;
+          _secondaryReachable[key] = false;
           _clearCameraLoading();
         });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Échec lecture « ${cam.label} » : $e')),
+        );
       }
     } finally {
       if (mounted) setState(() => _cameraActionInProgress = false);
     }
   }
 
-  /// Action Stop (caméra secondaire) : arrête le flux HLS et ferme toujours le cache objectif.
-  Future<void> _stopSecondaryCamera(SecondaryCameraConfig cam) async {
+  /// Action Stop (caméra secondaire satellite) : arrête le flux HLS et ferme le
+  /// cache objectif via le hub (`POST /api/v1/commands/shutter` avec `sensor_id`).
+  Future<void> _stopSecondaryCamera(Sensor cam) async {
+    final key = cam.sensorKey;
     if (_cameraActionInProgress) return;
     setState(() => _cameraActionInProgress = true);
 
     try {
       _wasPlayingBeforeBackground = false;
-      if (_activeVideoCameraId == cam.id ||
-          _playingCameraId == cam.id ||
-          _loadingCameraId == cam.id) {
+      if (_activeVideoCameraId == key ||
+          _playingCameraId == key ||
+          _loadingCameraId == key) {
         await _player.stop();
-        if (_playingCameraId == cam.id) {
+        if (_playingCameraId == key) {
           _playingCameraId = null;
         }
-        if (_loadingCameraId == cam.id) {
+        if (_loadingCameraId == key) {
           _clearCameraLoading();
         }
       }
 
-      final controller = ref.read(secondaryCameraControllerProvider);
-      var activeCam = cam;
-      final currentSettings = ref.read(settingsProvider).valueOrNull;
-      final primaryPassword = currentSettings?.adminPassword ?? '';
-      final primaryAutoUpdate =
-          ref.read(openQiaraProvider).autoUpdateEnabled ??
-              currentSettings?.autoUpdate;
-      if (activeCam.needsPasswordSync(primaryPassword)) {
-        final synced =
-            await controller.syncPasswordWithPrimary(activeCam, primaryPassword);
-        if (synced) {
-          await ref
-              .read(settingsProvider.notifier)
-              .updateSecondaryCameraPassword(activeCam.id, primaryPassword);
-          activeCam = activeCam.copyWith(adminPassword: primaryPassword);
-        }
-      }
-      if (activeCam.needsAutoUpdateSync(primaryAutoUpdate)) {
-        final synced = await controller.syncAutoUpdateWithPrimary(
-          activeCam,
-          primaryAutoUpdate!,
-        );
-        if (synced) {
-          await ref
-              .read(settingsProvider.notifier)
-              .updateSecondaryCameraAutoUpdate(activeCam.id, primaryAutoUpdate);
-          activeCam = activeCam.copyWith(autoUpdate: primaryAutoUpdate);
-        }
-      }
-
-      await controller.closeShutter(activeCam);
-      if (mounted) {
-        setState(() => _secondaryReachable[activeCam.id] = true);
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() => _secondaryReachable[cam.id] = false);
-      }
+      await _closeSecondaryShutterIfAllowed(cam);
     } finally {
       if (mounted) setState(() => _cameraActionInProgress = false);
     }
-  }
-
-  Future<void> _deleteSecondaryCamera(SecondaryCameraConfig cam) async {
-    if (_activeVideoCameraId == cam.id ||
-        _playingCameraId == cam.id ||
-        _loadingCameraId == cam.id ||
-        _expandedCameraId == cam.id) {
-      await _player.stop();
-      _playingCameraId = null;
-      if (_loadingCameraId == cam.id) {
-        _clearCameraLoading();
-      }
-      if (mounted) {
-        setState(() {
-          if (_expandedCameraId == cam.id) {
-            _expandedCameraId = _primaryCameraKey;
-          }
-          if (_activeVideoCameraId == cam.id) {
-            _activeVideoCameraId = _primaryCameraKey;
-          }
-        });
-      }
-    }
-    _secondaryReachable.remove(cam.id);
-    _secondaryUpsideDown.remove(cam.id);
-    _upsideDownBusyIds.remove(cam.id);
-    await ref.read(settingsProvider.notifier).removeSecondaryCamera(cam.id);
   }
 
   void _openFullscreen({String title = 'Caméra principale'}) {
@@ -822,74 +839,187 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     );
   }
 
-  Future<void> _addCamera() async {
-    final current =
-        ref.read(settingsProvider).valueOrNull ?? const AppSettings.empty();
+  Future<void> _addRoom() async {
+    final name = await showAddRoomDialog(context);
+    if (name == null || name.isEmpty || !mounted) return;
+    final created = await ref.read(settingsProvider.notifier).addRoom(name);
+    if (!mounted) return;
 
-    if (!current.isConfigured) {
-      final result = await showCameraAssociationDialog(
-        context,
-        adminPassword: current.adminPassword,
-        initialLocalIp: current.knownLocalCameraIp,
-        isSecondary: false,
-        externalPort: IpResolverClient.openQiaraPort,
-        primaryServerId: current.serverId,
-        primaryLocalIp: current.knownLocalCameraIp,
-        secondaryServerIds: current.associatedServerIds(includePrimary: false),
-        secondaryLocalIps: current.associatedLocalIps(includePrimary: false),
-      );
-      if (result == null || !mounted) return;
-      await ref.read(settingsProvider.notifier).updateSettings(
-            current.copyWith(
-              serverId: result.serverId,
-              adminPassword: result.adminPassword,
-              connectionMode: result.connectionMode,
-              directBaseUrl: result.directBaseUrl,
-              localCameraIp: result.localCameraIp,
-            ),
-          );
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Caméra principale associée.'),
-        ),
-      );
-      return;
+    final allRooms = ref.read(settingsProvider).valueOrNull?.rooms ?? const [];
+    final sensors = ref.read(openQiaraProvider).sensors;
+    await _editRoomSensors(
+      created,
+      allRooms,
+      sensors,
+      cancelLabel: 'Plus tard',
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text('Pièce « $name » ajoutée.')));
+  }
+
+  Future<void> _editRoomSensors(
+    RoomGroup room,
+    List<RoomGroup> allRooms,
+    List<Sensor> sensors, {
+    String cancelLabel = 'Annuler',
+  }) async {
+    String? otherRoomNameFor(String sensorKey) {
+      for (final other in allRooms) {
+        if (other.id != room.id && other.sensorKeys.contains(sensorKey)) {
+          return other.name;
+        }
+      }
+      return null;
     }
 
-    final nextPort = current.nextAvailableSecondaryExternalPort();
-    final activeAutoUpdate =
-        ref.read(openQiaraProvider).autoUpdateEnabled ?? current.autoUpdate;
-    final result = await showCameraAssociationDialog(
-      context,
-      adminPassword: current.adminPassword,
-      isSecondary: true,
-      externalPort: nextPort,
-      primaryAutoUpdate: activeAutoUpdate,
-      primaryServerId: current.serverId,
-      primaryLocalIp: current.knownLocalCameraIp,
-      secondaryServerIds: current.associatedServerIds(includePrimary: false),
-      secondaryLocalIps: current.associatedLocalIps(includePrimary: false),
-    );
-    if (result == null || !mounted) return;
+    final options = <RoomSensorOption>[
+      RoomSensorOption(
+        key: RoomGroup.primaryCameraSensorKey,
+        label: 'Caméra principale',
+        typeLabel: 'Caméra principale',
+        otherRoomName: otherRoomNameFor(RoomGroup.primaryCameraSensorKey),
+      ),
+      ...sensors.map(
+        (s) => RoomSensorOption(
+          key: s.sensorKey,
+          label: s.label,
+          typeLabel: s.typeLabel,
+          otherRoomName: otherRoomNameFor(s.sensorKey),
+        ),
+      ),
+    ];
 
-    final secondary = SecondaryCameraConfig(
-      id: result.serverId,
-      name: current.nextSecondaryCameraDefaultName(),
-      serverId: result.serverId,
-      adminPassword: result.adminPassword,
-      connectionMode: result.connectionMode,
-      directBaseUrl: result.directBaseUrl,
-      localCameraIp: result.localCameraIp,
-      externalPort: result.externalPort,
-      autoUpdate: result.autoUpdate,
+    final validKeys = options.map((o) => o.key).toSet();
+    final initialSelected = room.sensorKeys.where(validKeys.contains).toList();
+
+    final selected = await showRoomSensorsDialog(
+      context,
+      roomName: room.name,
+      options: options,
+      initiallySelected: initialSelected,
+      cancelLabel: cancelLabel,
     );
-    await ref.read(settingsProvider.notifier).addSecondaryCamera(secondary);
-    unawaited(_refreshSecondaryReachability());
+    if (selected == null || !mounted) return;
+    await ref
+        .read(settingsProvider.notifier)
+        .assignSensorsToRoom(room.id, selected);
+  }
+
+  Future<void> _deleteRoom(RoomGroup room) async {
+    final confirmed = await showDeleteRoomDialog(
+      context,
+      roomName: room.name,
+    );
+    if (!confirmed || !mounted) return;
+    await ref.read(settingsProvider.notifier).deleteRoom(room.id);
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('Caméra « ${secondary.name} » ajoutée.'),
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text('Pièce « ${room.name} » supprimée.')),
+      );
+  }
+
+  Future<void> _moveRoom(RoomGroup room, {required int delta}) async {
+    await ref.read(settingsProvider.notifier).moveRoom(room.id, delta: delta);
+  }
+
+  Widget _buildPrimaryCameraSensorTile(
+    OpenQiaraState appState,
+    OpenQiaraNotifier notifier,
+    bool isConfigured,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: CameraSensorCard(
+        camera: appState.camera,
+        onToggleNightAllowed:
+            !isConfigured ? null : notifier.setCameraNightAllowed,
+        onToggleManualShutter:
+            !isConfigured ? null : notifier.setCameraManualShutter,
+        onOpenShutter: !isConfigured
+            ? null
+            : () async {
+                final ok = await notifier.setShutter(open: true);
+                if (!ok) {
+                  throw StateError(
+                    ref.read(openQiaraProvider).lastMessage ??
+                        'Échec d\'ouverture du cache objectif.',
+                  );
+                }
+              },
+        onCloseShutter: !isConfigured
+            ? null
+            : () async {
+                final ok = await notifier.setShutter(open: false);
+                if (!ok) {
+                  throw StateError(
+                    ref.read(openQiaraProvider).lastMessage ??
+                        'Échec de fermeture du cache objectif.',
+                  );
+                }
+              },
+      ),
+    );
+  }
+
+  Widget _buildSensorTile(
+    Sensor s,
+    OpenQiaraNotifier notifier,
+    bool isConfigured,
+  ) {
+    if (s.isCamera) {
+      final isManual = _secondaryManualShutter[s.sensorKey] == true;
+      final secondaryCameraState = CameraSensorState(
+        motion: s.isCameraAlertState,
+        shutterOpen: s.shutterOpen,
+        shutterFollows: isManual ? 'none' : (s.nightAllowed ? 'away' : 'all'),
+        rememberedNightAllowed: s.nightAllowed,
+      );
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: CameraSensorCard(
+          key: ValueKey('sensor_cam_${s.id}'),
+          title: s.label,
+          subtitle: 'Caméra secondaire',
+          detectionLabel: s.cameraDetectionLabel,
+          isAlert: s.isCameraAlertState,
+          reachable: s.reachable,
+          camera: secondaryCameraState,
+          onToggleNightAllowed: !isConfigured
+              ? null
+              : (allowed) => _toggleSecondaryNightAllowed(s, allowed),
+          onToggleManualShutter: !isConfigured
+              ? null
+              : (manual) => _toggleSecondaryManualShutter(s, manual),
+          onOpenShutter: !isConfigured
+              ? null
+              : () => _setSecondarySensorShutter(s, open: true),
+          onCloseShutter: !isConfigured
+              ? null
+              : () => _setSecondarySensorShutter(s, open: false),
+          onRename: !isConfigured
+              ? null
+              : (newLabel) => notifier.updateSensor(s.id, label: newLabel),
+          onDelete: !isConfigured ? null : () => _deleteSecondarySensor(s),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: SensorCard(
+        sensor: s,
+        onToggleNightAllowed: (value) =>
+            notifier.updateSensor(s.id, nightAllowed: value),
+        onToggleInstant: (value) =>
+            notifier.updateSensor(s.id, instant: value),
+        onRename: (newLabel) => notifier.updateSensor(s.id, label: newLabel),
+        onDelete: () => notifier.deleteSensor(s.id),
+        onTestSiren:
+            s.type.toUpperCase() == 'SRN' ? notifier.testSiren : null,
       ),
     );
   }
@@ -898,6 +1028,22 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
+    final isConfigured = appState.connection != ConnectionStatus.unconfigured;
+    final rooms = ref.watch(
+      settingsProvider.select((async) => async.valueOrNull?.rooms ?? const []),
+    );
+
+    final assignedKeys = <String>{
+      for (final room in rooms) ...room.sensorKeys,
+    };
+
+    final unassignedTiles = <Widget>[
+      if (!assignedKeys.contains(RoomGroup.primaryCameraSensorKey))
+        _buildPrimaryCameraSensorTile(appState, notifier, isConfigured),
+      ...appState.sensors
+          .where((s) => !assignedKeys.contains(s.sensorKey))
+          .map((s) => _buildSensorTile(s, notifier, isConfigured)),
+    ];
 
     return RefreshIndicator(
       onRefresh: () => Future.wait([
@@ -907,8 +1053,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
       child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
-          if (appState.connection == ConnectionStatus.unconfigured &&
-              appState.lastMessage != null)
+          if (!isConfigured && appState.lastMessage != null)
             Padding(
               padding: const EdgeInsets.only(bottom: 12),
               child: Text(
@@ -954,73 +1099,108 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
                 ),
               ),
               const Spacer(),
-              TextButton.icon(
-                onPressed: _openPairing,
-                icon: const Icon(Icons.add, size: 18),
-                label: const Text(
-                  'Ajouter',
-                  style: TextStyle(fontWeight: FontWeight.w600),
+              PopupMenuButton<HomeAddMenuAction>(
+                key: const ValueKey('home_add_menu_button'),
+                tooltip: 'Ajouter un capteur ou une pièce',
+                onSelected: (action) {
+                  switch (action) {
+                    case HomeAddMenuAction.addSensor:
+                      _openPairing();
+                      break;
+                    case HomeAddMenuAction.addRoom:
+                      unawaited(_addRoom());
+                      break;
+                  }
+                },
+                itemBuilder: (context) => const [
+                  PopupMenuItem<HomeAddMenuAction>(
+                    value: HomeAddMenuAction.addSensor,
+                    child: Row(
+                      children: [
+                        Icon(Icons.sensors, size: 18),
+                        SizedBox(width: 10),
+                        Text('Ajouter un capteur'),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem<HomeAddMenuAction>(
+                    value: HomeAddMenuAction.addRoom,
+                    child: Row(
+                      children: [
+                        Icon(Icons.meeting_room_outlined, size: 18),
+                        SizedBox(width: 10),
+                        Text('Ajouter une pièce'),
+                      ],
+                    ),
+                  ),
+                ],
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.add, size: 18, color: scheme.primary),
+                      const SizedBox(width: 6),
+                      Text(
+                        'Ajouter',
+                        style: TextStyle(
+                          color: scheme.primary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: CameraSensorCard(
-              camera: appState.camera,
-              onToggleNightAllowed:
-                  appState.connection == ConnectionStatus.unconfigured
-                      ? null
-                      : notifier.setCameraNightAllowed,
-              onToggleManualShutter:
-                  appState.connection == ConnectionStatus.unconfigured
-                      ? null
-                      : notifier.setCameraManualShutter,
-              onOpenShutter:
-                  appState.connection == ConnectionStatus.unconfigured
-                      ? null
-                      : () async {
-                          final ok = await notifier.setShutter(open: true);
-                          if (!ok) {
-                            throw StateError(
-                              ref.read(openQiaraProvider).lastMessage ??
-                                  'Échec d\'ouverture du cache objectif.',
-                            );
-                          }
-                        },
-              onCloseShutter:
-                  appState.connection == ConnectionStatus.unconfigured
-                      ? null
-                      : () async {
-                          final ok = await notifier.setShutter(open: false);
-                          if (!ok) {
-                            throw StateError(
-                              ref.read(openQiaraProvider).lastMessage ??
-                                  'Échec de fermeture du cache objectif.',
-                            );
-                          }
-                        },
-            ),
-          ),
-          ...appState.sensors.map(
-            (s) => Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: SensorCard(
-                sensor: s,
-                onToggleNightAllowed: (value) =>
-                    notifier.updateSensor(s.id, nightAllowed: value),
-                onToggleInstant: (value) =>
-                    notifier.updateSensor(s.id, instant: value),
-                onRename: (newLabel) =>
-                    notifier.updateSensor(s.id, label: newLabel),
-                onDelete: () => notifier.deleteSensor(s.id),
-                onTestSiren: s.type.toUpperCase() == 'SRN'
-                    ? notifier.testSiren
-                    : null,
+          const SizedBox(height: 6),
+          if (unassignedTiles.isNotEmpty)
+            RoomGroupSection(
+              room: const RoomGroup(
+                id: '__unassigned__',
+                name: 'Non localisé',
               ),
+              readOnly: true,
+              children: unassignedTiles,
             ),
-          ),
+          ...List.generate(rooms.length, (index) {
+            final room = rooms[index];
+            final sensorByKey = {
+              for (final s in appState.sensors) s.sensorKey: s,
+            };
+            final roomTiles = <Widget>[];
+            for (final key in room.sensorKeys) {
+              if (key == RoomGroup.primaryCameraSensorKey) {
+                roomTiles.add(
+                  _buildPrimaryCameraSensorTile(
+                    appState,
+                    notifier,
+                    isConfigured,
+                  ),
+                );
+              } else {
+                final s = sensorByKey[key];
+                if (s != null) {
+                  roomTiles.add(_buildSensorTile(s, notifier, isConfigured));
+                }
+              }
+            }
+            return RoomGroupSection(
+              room: room,
+              canMoveUp: index > 0,
+              canMoveDown: index < rooms.length - 1,
+              onMoveUp: () => unawaited(_moveRoom(room, delta: -1)),
+              onMoveDown: () => unawaited(_moveRoom(room, delta: 1)),
+              onEditSensors: () =>
+                  unawaited(_editRoomSensors(room, rooms, appState.sensors)),
+              onDelete: () => unawaited(_deleteRoom(room)),
+              children: roomTiles,
+            );
+          }),
         ],
       ),
     );
@@ -1044,18 +1224,18 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
   Widget _buildCameraTab(
     OpenQiaraState appState,
     OpenQiaraNotifier notifier,
-    AppSettings settings,
   ) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
     final keepsShutterOpenOnStop = appState.alarm != null &&
         !appState.camera.shouldCloseShutterOnStop(appState.alarm?.state);
-    final totalCameras = 1 + settings.secondaryCameras.length;
+    final secondaryCameras = _secondaryCameraSensors(appState.sensors);
+    final totalCameras = 1 + secondaryCameras.length;
 
     return RefreshIndicator(
       onRefresh: () => Future.wait([
-        _refreshSecondaryReachability(),
+        notifier.refreshSensors().then((_) => _refreshSecondaryReachability()),
         notifier.refreshStatus(),
         notifier.refreshCameraConfig(),
       ]),
@@ -1091,15 +1271,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
                   ),
                 ),
               ),
-              const Spacer(),
-              TextButton.icon(
-                onPressed: _addCamera,
-                icon: const Icon(Icons.add, size: 18),
-                label: const Text(
-                  'Ajouter',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-              ),
             ],
           ),
           const SizedBox(height: 10),
@@ -1116,6 +1287,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
                     : null,
             isPlaying: _playingCameraId == _primaryCameraKey,
             isLoadingStream: _loadingCameraId == _primaryCameraKey,
+            countdownSeconds: 6,
             actionInProgress: _cameraActionInProgress,
             upsideDown: appState.cameraUpsideDown ?? false,
             upsideDownBusy: _upsideDownBusyIds.contains(_primaryCameraKey),
@@ -1130,34 +1302,51 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
                 ? 'Le cache objectif restera ouvert lors de l\'arrêt du flux.'
                 : null,
           ),
-          ...settings.secondaryCameras.map(
-            (cam) => Padding(
+          ...secondaryCameras.map((cam) {
+            final key = cam.sensorKey;
+            final currentSettings = ref.watch(settingsProvider).valueOrNull;
+            final effectiveUrl = currentSettings != null
+                ? currentSettings.effectiveSecondaryBaseUrl(
+                    cam,
+                    secondaryCameras,
+                  )
+                : cam.localBaseUrl;
+            final hasUrl = effectiveUrl != null && effectiveUrl.isNotEmpty;
+            return Padding(
               padding: const EdgeInsets.only(top: 10),
-              child: SecondaryCameraCard(
-                key: ValueKey(cam.id),
-                camera: cam,
-                connectionStatus: _secondaryConnectionStatus(cam.id),
-                expanded: _expandedCameraId == cam.id,
-                onToggleExpand: () => unawaited(_toggleCameraExpanded(cam.id)),
+              child: CameraTileCard(
+                key: ValueKey('cam_tile_$key'),
+                cameraKey: key,
+                name: cam.label,
+                connectionStatus: _secondaryConnectionStatus(
+                  cam,
+                  secondaryCameras,
+                  currentSettings,
+                ),
+                expanded: _expandedCameraId == key,
+                onToggleExpand: () => unawaited(_toggleCameraExpanded(key)),
                 activeVideoController:
-                    _activeVideoCameraId == cam.id ? _videoController : null,
-                isPlaying: _playingCameraId == cam.id,
-                isLoadingStream: _loadingCameraId == cam.id,
+                    _activeVideoCameraId == key ? _videoController : null,
+                isPlaying: _playingCameraId == key,
+                isLoadingStream: _loadingCameraId == key,
+                countdownSeconds: 3,
                 actionInProgress: _cameraActionInProgress,
-                upsideDown: _secondaryUpsideDown[cam.id] ?? false,
-                upsideDownBusy: _upsideDownBusyIds.contains(cam.id),
-                onToggleUpsideDown: (value) =>
-                    _toggleSecondaryUpsideDown(cam, value),
-                onPlay: () => _playSecondaryCamera(cam),
-                onStop: () => _stopSecondaryCamera(cam),
-                onFullscreen: () => _openFullscreen(title: cam.name),
-                onRename: (newName) => ref
-                    .read(settingsProvider.notifier)
-                    .renameSecondaryCamera(cam.id, newName),
-                onDelete: () => _deleteSecondaryCamera(cam),
+                upsideDown: _secondaryUpsideDown[key] ?? false,
+                upsideDownBusy: _upsideDownBusyIds.contains(key),
+                onToggleUpsideDown: hasUrl
+                    ? (value) => _toggleSecondaryUpsideDown(cam, value)
+                    : null,
+                onPlay: hasUrl ? () => _playSecondaryCamera(cam) : null,
+                onStop: hasUrl ? () => _stopSecondaryCamera(cam) : null,
+                onFullscreen: () => _openFullscreen(title: cam.label),
+                footerHint: !hasUrl
+                    ? 'Adresse IP locale en attente d\'annonce sur le réseau.'
+                    : (keepsShutterOpenOnStop
+                        ? 'Le cache objectif restera ouvert lors de l\'arrêt du flux.'
+                        : null),
               ),
-            ),
-          ),
+            );
+          }),
         ],
       ),
     );
@@ -1169,15 +1358,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
       final loaded = next.valueOrNull;
       if (loaded != null) {
         _maybeLaunchAssociationOnStartup(loaded);
-        _updatePasswordSyncSchedule(loaded);
         _updateDynamicPublicIpSchedule(loaded);
       }
     });
 
     final appState = ref.watch(openQiaraProvider);
     final notifier = ref.read(openQiaraProvider.notifier);
-    final settings =
-        ref.watch(settingsProvider).valueOrNull ?? const AppSettings.empty();
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
 
@@ -1216,7 +1402,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
         children: [
           _buildHomeTab(appState, notifier),
           _buildAlarmTab(appState, notifier),
-          _buildCameraTab(appState, notifier, settings),
+          _buildCameraTab(appState, notifier),
           const SettingsForm(),
         ],
       ),

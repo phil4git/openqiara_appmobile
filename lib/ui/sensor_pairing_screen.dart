@@ -19,6 +19,7 @@ class _SensorPairingScreenState extends ConsumerState<SensorPairingScreen> {
     (code: 'PIR', label: 'PIR - Détecteur de mouvement'),
     (code: 'SRN', label: 'SRN - Sirène'),
     (code: 'KPD', label: 'KPD - Clavier'),
+    (code: 'CAM', label: 'CAM - Caméra secondaire'),
   ];
 
   String _selectedType = 'DWS';
@@ -58,8 +59,9 @@ class _SensorPairingScreenState extends ConsumerState<SensorPairingScreen> {
       }
       setState(() {
         _sessionId = session;
-        _statusMessage =
-            'Appairage en cours : passez le capteur ($_selectedType) en mode appairage...';
+        _statusMessage = _selectedType == 'CAM'
+            ? 'Appairage en cours : allumez la caméra secondaire (elle attend le hub automatiquement, sans bouton d\'appairage)...'
+            : 'Appairage en cours : passez le capteur ($_selectedType) en mode appairage...';
       });
       _pollTimer?.cancel();
       _pollTimer = Timer.periodic(

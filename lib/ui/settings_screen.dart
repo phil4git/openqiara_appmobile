@@ -8,7 +8,6 @@ import '../models/openqiara_models.dart';
 import '../providers/app_providers.dart';
 import '../services/ip_resolver_client.dart';
 import '../services/openqiara_client.dart';
-import 'qr_scanner_screen.dart';
 
 /// Formulaire de réglages réutilisable (intégré dans l'onglet Réglages ou un écran dédié).
 class SettingsForm extends ConsumerStatefulWidget {
@@ -21,19 +20,49 @@ class SettingsForm extends ConsumerStatefulWidget {
 }
 
 class _SettingsFormState extends ConsumerState<SettingsForm> {
+  static const String _sectionLocalCameras = 'local_cameras';
+  static const String _sectionInternetAccess = 'internet_access';
+  static const String _sectionSiren = 'siren';
+  static const String _sectionSystem = 'system';
+
   final _sirenFormKey = GlobalKey<FormState>();
+  String? _expandedSectionId = _sectionLocalCameras;
   late final TextEditingController _armingDelayCtrl;
   late final TextEditingController _pendingDelayCtrl;
   late final TextEditingController _wailDurationCtrl;
-  String _serverId = '';
+  late final TextEditingController _fixedPublicIpCtrl;
+  late final TextEditingController _domainNameCtrl;
+  final Map<String, TextEditingController> _portCtrls = {};
+
   String _adminPassword = '';
   bool _backgroundMonitoring = true;
-  CameraConnectionMode _connectionMode = CameraConnectionMode.dynamicIdIpOq;
-  String _directBaseUrl = '';
   String _localCameraIp = '';
+  bool _internetAccessEnabled = false;
+  InternetAccessMode _internetAccessMode = InternetAccessMode.fixedPublicIp;
+  String _dynamicPublicIp = '';
+  Map<String, int> _cameraExternalPorts = const {};
+
   bool _hydrated = false;
   bool _sirenHydrated = false;
   bool _systemBusy = false;
+  bool _associationDialogOpen = false;
+  bool _internetDirty = false;
+  String? _internetValidationError;
+  bool _publicIpLoading = false;
+  String? _publicIpLookupError;
+
+  // Test de connectivité locale (carte "Connexion aux caméras")
+  bool _localProbeRunning = false;
+  bool _isOnLocalNetwork = false;
+  final Map<String, bool> _localReachable = {};
+  int _localProbeGen = 0;
+
+  // Test de connectivité externe (carte "Connexion depuis Internet")
+  bool _externalProbeRunning = false;
+  final Map<String, bool> _externalReachable = {};
+  int _externalProbeGen = 0;
+
+  String _lastSecondarySignature = '';
 
   @override
   void initState() {
@@ -41,12 +70,16 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     final current = ref.read(settingsProvider).valueOrNull;
     _hydrated = current != null;
     final initial = current ?? const AppSettings.empty();
-    _serverId = initial.serverId;
     _adminPassword = initial.adminPassword;
     _backgroundMonitoring = initial.backgroundMonitoring;
-    _connectionMode = initial.connectionMode;
-    _directBaseUrl = initial.directBaseUrl;
     _localCameraIp = initial.knownLocalCameraIp;
+    _internetAccessEnabled = initial.internetAccessEnabled;
+    _internetAccessMode = initial.internetAccessMode;
+    _dynamicPublicIp = initial.dynamicPublicIp;
+    _cameraExternalPorts = Map<String, int>.from(initial.cameraExternalPorts);
+
+    _fixedPublicIpCtrl = TextEditingController(text: initial.fixedPublicIp);
+    _domainNameCtrl = TextEditingController(text: initial.domainName);
 
     final sirenCfg = ref.read(openQiaraProvider).sirenConfig;
     _sirenHydrated = sirenCfg.armingDelaySeconds != null ||
@@ -61,97 +94,566 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     _wailDurationCtrl = TextEditingController(
       text: sirenCfg.wailDurationSeconds?.toString() ?? '',
     );
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final cams = _secondaryCameras(ref.read(openQiaraProvider).sensors);
+      _syncPortControllers(_buildDraftSettings(), cams, force: true);
+      if (_localCameraIp.isNotEmpty) {
+        unawaited(_probeLocalCameras());
+      }
+      if (_internetAccessEnabled && _buildDraftSettings().hasValidPublicUrl) {
+        unawaited(_probeExternalCameras());
+      }
+    });
   }
 
   @override
   void dispose() {
+    _localProbeGen++;
+    _externalProbeGen++;
     _armingDelayCtrl.dispose();
     _pendingDelayCtrl.dispose();
     _wailDurationCtrl.dispose();
+    _fixedPublicIpCtrl.dispose();
+    _domainNameCtrl.dispose();
+    for (final ctrl in _portCtrls.values) {
+      ctrl.dispose();
+    }
+    _portCtrls.clear();
     super.dispose();
   }
 
-  Future<void> _persistAndReconnect({
-    String? serverId,
+  List<Sensor> _secondaryCameras(List<Sensor> sensors) =>
+      sensors.where((s) => s.isCamera).toList();
+
+  AppSettings _buildDraftSettings({
     String? adminPassword,
     bool? backgroundMonitoring,
-    CameraConnectionMode? connectionMode,
-    String? directBaseUrl,
     String? localCameraIp,
-    String? feedbackMessage,
-  }) async {
-    final nextServerId = serverId != null
-        ? IpResolverClient.normalizeServerId(serverId)
-        : _serverId;
-    final nextPassword = adminPassword ?? _adminPassword;
-    final nextBg = backgroundMonitoring ?? _backgroundMonitoring;
-    final nextMode = connectionMode ?? _connectionMode;
-    final nextDirectUrl = directBaseUrl ?? _directBaseUrl;
-    final nextLocalIp = localCameraIp ?? _localCameraIp;
-
-    setState(() {
-      _serverId = nextServerId;
-      _adminPassword = nextPassword;
-      _backgroundMonitoring = nextBg;
-      _connectionMode = nextMode;
-      _directBaseUrl = nextDirectUrl;
-      _localCameraIp = nextLocalIp;
-    });
-
-    final current =
-        ref.read(settingsProvider).valueOrNull ?? const AppSettings.empty();
-    final next = current.copyWith(
-      serverId: nextServerId,
-      adminPassword: nextPassword,
-      backgroundMonitoring: nextBg,
-      connectionMode: nextMode,
-      directBaseUrl: nextDirectUrl,
-      localCameraIp: nextLocalIp,
+    bool? internetAccessEnabled,
+    InternetAccessMode? internetAccessMode,
+    String? fixedPublicIp,
+    String? domainName,
+    String? dynamicPublicIp,
+    Map<String, int>? cameraExternalPorts,
+  }) {
+    final existingRooms =
+        ref.read(settingsProvider).valueOrNull?.rooms ?? const [];
+    return AppSettings(
+      adminPassword: adminPassword ?? _adminPassword,
+      backgroundMonitoring: backgroundMonitoring ?? _backgroundMonitoring,
+      localCameraIp: localCameraIp ?? _localCameraIp,
+      internetAccessEnabled: internetAccessEnabled ?? _internetAccessEnabled,
+      internetAccessMode: internetAccessMode ?? _internetAccessMode,
+      fixedPublicIp: fixedPublicIp ?? _fixedPublicIpCtrl.text.trim(),
+      domainName: domainName ?? _domainNameCtrl.text.trim(),
+      dynamicPublicIp: dynamicPublicIp ?? _dynamicPublicIp,
+      cameraExternalPorts: cameraExternalPorts ?? _cameraExternalPorts,
+      rooms: existingRooms,
     );
-    await ref.read(settingsProvider.notifier).updateSettings(next);
-    if (!mounted) return;
-    if (widget.onSaved != null) {
-      widget.onSaved!();
-    } else if (feedbackMessage != null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(feedbackMessage)),
-      );
+  }
+
+  void _syncPortControllers(
+    AppSettings settings,
+    List<Sensor> secondaryCameras, {
+    bool force = false,
+  }) {
+    final desiredPorts = <String, int>{
+      AppSettings.primaryCameraPortKey: settings.primaryExternalPort,
+      ...settings.resolveSecondaryExternalPorts(secondaryCameras),
+    };
+
+    for (final entry in desiredPorts.entries) {
+      final existing = _portCtrls[entry.key];
+      final expectedText = entry.value.toString();
+      if (existing == null) {
+        _portCtrls[entry.key] = TextEditingController(text: expectedText);
+      } else if (force && !_internetDirty && existing.text != expectedText) {
+        existing.text = expectedText;
+      }
+    }
+
+    final obsoleteKeys =
+        _portCtrls.keys.where((k) => !desiredPorts.containsKey(k)).toList();
+    for (final key in obsoleteKeys) {
+      _portCtrls.remove(key)?.dispose();
     }
   }
 
-  Future<void> _startCameraAssociation() async {
-    final currentSettings =
-        ref.read(settingsProvider).valueOrNull ?? const AppSettings.empty();
-    final result = await showCameraAssociationDialog(
-      context,
-      adminPassword: _adminPassword,
-      initialLocalIp: _localCameraIp,
-      externalPort: IpResolverClient.openQiaraPort,
-      primaryServerId: currentSettings.serverId,
-      primaryLocalIp: currentSettings.knownLocalCameraIp,
-      secondaryServerIds:
-          currentSettings.associatedServerIds(includePrimary: false),
-      secondaryLocalIps:
-          currentSettings.associatedLocalIps(includePrimary: false),
-    );
+  Future<void> _persistSettings(
+    AppSettings next, {
+    String? feedbackMessage,
+    bool invokeOnSaved = false,
+  }) async {
+    setState(() {
+      _adminPassword = next.adminPassword;
+      _backgroundMonitoring = next.backgroundMonitoring;
+      _localCameraIp = next.knownLocalCameraIp;
+      _internetAccessEnabled = next.internetAccessEnabled;
+      _internetAccessMode = next.internetAccessMode;
+      _dynamicPublicIp = next.dynamicPublicIp;
+      _cameraExternalPorts = Map<String, int>.from(next.cameraExternalPorts);
+      _internetDirty = false;
+      _internetValidationError = null;
+    });
+
+    await ref.read(settingsProvider.notifier).updateSettings(next);
+    if (!mounted) return;
+    if (invokeOnSaved && widget.onSaved != null) {
+      widget.onSaved!();
+    } else if (feedbackMessage != null) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(feedbackMessage)));
+    }
+  }
+
+  Future<void> _startPrimaryCameraAssociation() async {
+    _associationDialogOpen = true;
+    final CameraAssociationResult? result;
+    try {
+      result = await showCameraAssociationDialog(
+        context,
+        adminPassword: _adminPassword,
+        initialLocalIp: _localCameraIp,
+      );
+    } finally {
+      _associationDialogOpen = false;
+    }
     if (result == null || !mounted) return;
-    await _persistAndReconnect(
-      serverId: result.serverId,
+
+    final current =
+        ref.read(settingsProvider).valueOrNull ?? _buildDraftSettings();
+    final next = current.copyWith(
       adminPassword: result.adminPassword,
-      connectionMode: result.connectionMode,
-      directBaseUrl: result.directBaseUrl,
       localCameraIp: result.localCameraIp,
-      feedbackMessage: 'Association à la caméra OpenQiara terminée.',
     );
+    await _persistSettings(
+      next,
+      feedbackMessage: 'Association à la caméra principale terminée.',
+      invokeOnSaved: true,
+    );
+    if (!mounted) return;
+    unawaited(_probeLocalCameras());
+    if (next.internetAccessEnabled && next.hasValidPublicUrl) {
+      unawaited(_probeExternalCameras(overrideSettings: next));
+    }
   }
 
   Future<void> _toggleBackgroundMonitoring(bool enabled) async {
-    await _persistAndReconnect(
-      backgroundMonitoring: enabled,
+    final current =
+        ref.read(settingsProvider).valueOrNull ?? _buildDraftSettings();
+    await _persistSettings(
+      current.copyWith(backgroundMonitoring: enabled),
       feedbackMessage: enabled
           ? 'Exécution en arrière-plan activée.'
           : 'Exécution en arrière-plan désactivée.',
     );
+  }
+
+  /// Sonde la caméra principale sur son URL locale : si elle répond, le téléphone
+  /// est sur le même réseau local et l'on teste également chaque caméra secondaire.
+  Future<void> _probeLocalCameras() async {
+    final localIp = IpResolverClient.extractCleanHost(_localCameraIp);
+    if (localIp.isEmpty) {
+      if (mounted) {
+        setState(() {
+          _localProbeRunning = false;
+          _isOnLocalNetwork = false;
+          _localReachable.clear();
+        });
+      }
+      return;
+    }
+
+    final gen = ++_localProbeGen;
+    final secondaryCameras = _secondaryCameras(
+      ref.read(openQiaraProvider).sensors,
+    );
+    final probe = ref.read(localCameraProbeProvider);
+    final pwd = _adminPassword;
+
+    if (mounted) {
+      setState(() => _localProbeRunning = true);
+    }
+
+    bool primaryOnNetwork = false;
+    bool primaryAccessible = false;
+    try {
+      final res = await probe(
+        IpResolverClient.buildLocalCameraBaseUrl(localIp),
+        adminPassword: pwd,
+      );
+      primaryOnNetwork = true;
+      primaryAccessible =
+          res.authState != CameraAuthProbeState.passwordRequired;
+    } catch (_) {
+      primaryOnNetwork = false;
+    }
+
+    if (!mounted || gen != _localProbeGen) return;
+
+    if (!primaryOnNetwork) {
+      setState(() {
+        _localProbeRunning = false;
+        _isOnLocalNetwork = false;
+        _localReachable.clear();
+      });
+      return;
+    }
+
+    setState(() {
+      _isOnLocalNetwork = true;
+      _localReachable[AppSettings.primaryCameraPortKey] = primaryAccessible;
+    });
+
+    if (secondaryCameras.isEmpty) {
+      if (mounted && gen == _localProbeGen) {
+        setState(() => _localProbeRunning = false);
+      }
+      return;
+    }
+
+    final results = <String, bool>{};
+    await Future.wait(
+      secondaryCameras.map((cam) async {
+        final url = cam.localBaseUrl;
+        if (url == null || url.isEmpty) {
+          results[cam.sensorKey] = false;
+          return;
+        }
+        try {
+          final res = await probe(url, adminPassword: pwd);
+          results[cam.sensorKey] =
+              res.authState != CameraAuthProbeState.passwordRequired;
+        } catch (_) {
+          results[cam.sensorKey] = false;
+        }
+      }),
+    );
+
+    if (!mounted || gen != _localProbeGen) return;
+    setState(() {
+      _localReachable.addAll(results);
+      _localProbeRunning = false;
+    });
+  }
+
+  /// Teste la joignabilité externe (via l'URL publique) de la caméra principale
+  /// puis de chaque caméra secondaire.
+  Future<void> _probeExternalCameras({AppSettings? overrideSettings}) async {
+    final settings = overrideSettings ?? _buildDraftSettings();
+    if (!settings.internetAccessEnabled || !settings.hasValidPublicUrl) {
+      if (mounted) {
+        setState(() {
+          _externalProbeRunning = false;
+          _externalReachable.clear();
+        });
+      }
+      return;
+    }
+
+    final gen = ++_externalProbeGen;
+    final secondaryCameras = _secondaryCameras(
+      ref.read(openQiaraProvider).sensors,
+    );
+    final probe = ref.read(localCameraProbeProvider);
+    final pwd = settings.adminPassword;
+
+    if (mounted) {
+      setState(() => _externalProbeRunning = true);
+    }
+
+    final targets = <MapEntry<String, String>>[];
+    final primaryUrl = settings.primaryPublicBaseUrl;
+    if (primaryUrl != null && primaryUrl.isNotEmpty) {
+      targets.add(MapEntry(AppSettings.primaryCameraPortKey, primaryUrl));
+    }
+    for (final cam in secondaryCameras) {
+      final url = settings.secondaryPublicBaseUrl(cam, secondaryCameras);
+      if (url != null && url.isNotEmpty) {
+        targets.add(MapEntry(cam.sensorKey, url));
+      }
+    }
+
+    final results = <String, bool>{};
+    await Future.wait(
+      targets.map((entry) async {
+        try {
+          final res = await probe(entry.value, adminPassword: pwd);
+          results[entry.key] =
+              res.authState != CameraAuthProbeState.passwordRequired;
+        } catch (_) {
+          results[entry.key] = false;
+        }
+      }),
+    );
+
+    if (!mounted || gen != _externalProbeGen) return;
+    setState(() {
+      _externalReachable
+        ..clear()
+        ..addAll(results);
+      _externalProbeRunning = false;
+    });
+  }
+
+  Map<String, int>? _parseExternalPorts(List<Sensor> secondaryCameras) {
+    final parsed = <String, int>{};
+    final used = <int>{};
+
+    final keys = [
+      (AppSettings.primaryCameraPortKey, 'Caméra principale'),
+      ...secondaryCameras.map((c) => (c.sensorKey, c.label)),
+    ];
+
+    for (final (key, label) in keys) {
+      final raw = _portCtrls[key]?.text.trim() ?? '';
+      final port = int.tryParse(raw);
+      if (port == null || port < 1 || port > 65535) {
+        setState(() {
+          _internetValidationError =
+              'Port externe invalide pour « $label » (1 à 65535).';
+        });
+        return null;
+      }
+      if (!used.add(port)) {
+        setState(() {
+          _internetValidationError =
+              'Le port externe $port est attribué à plusieurs caméras.';
+        });
+        return null;
+      }
+      parsed[key] = port;
+    }
+    return parsed;
+  }
+
+  Future<bool> _verifyOnLocalNetwork() async {
+    final localIp = IpResolverClient.extractCleanHost(_localCameraIp);
+    if (localIp.isEmpty) {
+      if (mounted) setState(() => _isOnLocalNetwork = false);
+      return false;
+    }
+    try {
+      final res = await ref.read(localCameraProbeProvider)(
+        IpResolverClient.buildLocalCameraBaseUrl(localIp),
+        adminPassword: _adminPassword,
+      );
+      final onLocal = res.authState != CameraAuthProbeState.passwordRequired;
+      if (mounted) {
+        setState(() => _isOnLocalNetwork = onLocal);
+      }
+      return onLocal;
+    } catch (_) {
+      if (mounted) {
+        setState(() => _isOnLocalNetwork = false);
+      }
+      return false;
+    }
+  }
+
+  Future<void> _fetchPublicIpForCurrentMode({
+    required bool autoSaveWhenValid,
+  }) async {
+    if (_publicIpLoading) return;
+    setState(() {
+      _publicIpLoading = true;
+      _publicIpLookupError = null;
+    });
+
+    try {
+      if (_internetAccessMode == InternetAccessMode.dynamicPublicIp) {
+        final onLocal = await _verifyOnLocalNetwork();
+        if (!mounted) return;
+        if (!onLocal) {
+          setState(() {
+            _publicIpLoading = false;
+            _publicIpLookupError =
+                'Actualisation impossible : le téléphone doit être sur le réseau local du domicile.';
+          });
+          if (autoSaveWhenValid && _internetAccessEnabled) {
+            final draft = _buildDraftSettings();
+            if (draft.hasValidPublicUrl) {
+              await _persistSettings(draft);
+              if (mounted) {
+                unawaited(_probeExternalCameras(overrideSettings: draft));
+              }
+            }
+          }
+          return;
+        }
+      }
+
+      final ip = await ref.read(ipResolverProvider).fetchPublicIpv4();
+      if (!mounted) return;
+      if (_internetAccessMode == InternetAccessMode.fixedPublicIp) {
+        if (_fixedPublicIpCtrl.text.trim().isEmpty) {
+          _fixedPublicIpCtrl.text = ip;
+          _fixedPublicIpCtrl.selection =
+              TextSelection.collapsed(offset: ip.length);
+        }
+      } else if (_internetAccessMode == InternetAccessMode.dynamicPublicIp) {
+        _dynamicPublicIp = ip;
+      }
+      setState(() => _publicIpLoading = false);
+
+      if (autoSaveWhenValid && _internetAccessEnabled) {
+        final draft = _buildDraftSettings();
+        if (draft.hasValidPublicUrl) {
+          await _persistSettings(draft);
+          if (mounted) {
+            unawaited(_probeExternalCameras(overrideSettings: draft));
+          }
+        }
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _publicIpLoading = false;
+        _publicIpLookupError = IpResolverClient.formatError(e);
+      });
+    }
+  }
+
+  Future<void> _toggleInternetAccess(bool enabled) async {
+    final secondaryCameras = _secondaryCameras(
+      ref.read(openQiaraProvider).sensors,
+    );
+    if (!enabled) {
+      final current =
+          ref.read(settingsProvider).valueOrNull ?? _buildDraftSettings();
+      await _persistSettings(
+        current.copyWith(internetAccessEnabled: false),
+        feedbackMessage:
+            'Accès depuis Internet désactivé. Utilisation des URL locales.',
+      );
+      if (mounted) {
+        setState(() {
+          _externalProbeRunning = false;
+          _externalReachable.clear();
+          _publicIpLookupError = null;
+        });
+      }
+      return;
+    }
+
+    setState(() {
+      _internetAccessEnabled = true;
+      _internetValidationError = null;
+      _publicIpLookupError = null;
+    });
+    _syncPortControllers(_buildDraftSettings(), secondaryCameras);
+
+    final needsFixedLookup =
+        _internetAccessMode == InternetAccessMode.fixedPublicIp &&
+            _fixedPublicIpCtrl.text.trim().isEmpty;
+    final needsDynamicLookup =
+        _internetAccessMode == InternetAccessMode.dynamicPublicIp &&
+            !IpResolverClient.isValidIpv4Address(_dynamicPublicIp);
+
+    if (needsFixedLookup || needsDynamicLookup) {
+      await _fetchPublicIpForCurrentMode(autoSaveWhenValid: true);
+      return;
+    }
+
+    final draft = _buildDraftSettings(internetAccessEnabled: true);
+    await _persistSettings(draft);
+    if (mounted && draft.hasValidPublicUrl) {
+      unawaited(_probeExternalCameras(overrideSettings: draft));
+    }
+  }
+
+  Future<void> _selectInternetAccessMode(InternetAccessMode mode) async {
+    setState(() {
+      _internetAccessMode = mode;
+      _internetValidationError = null;
+      _publicIpLookupError = null;
+    });
+
+    if (mode == InternetAccessMode.fixedPublicIp &&
+        _fixedPublicIpCtrl.text.trim().isEmpty) {
+      await _fetchPublicIpForCurrentMode(autoSaveWhenValid: true);
+      return;
+    }
+
+    if (mode == InternetAccessMode.dynamicPublicIp) {
+      await _fetchPublicIpForCurrentMode(autoSaveWhenValid: true);
+      return;
+    }
+
+    final draft = _buildDraftSettings(internetAccessMode: mode);
+    if (draft.hasValidPublicUrl) {
+      await _persistSettings(draft);
+      if (mounted) {
+        unawaited(_probeExternalCameras(overrideSettings: draft));
+      }
+    } else {
+      setState(() {
+        _internetDirty = true;
+        _externalReachable.clear();
+      });
+    }
+  }
+
+  Future<void> _applyInternetConfigIfValid() async {
+    if (!_internetAccessEnabled) return;
+    final secondaryCameras = _secondaryCameras(
+      ref.read(openQiaraProvider).sensors,
+    );
+    final ports = _parseExternalPorts(secondaryCameras);
+    if (ports == null) return;
+
+    final fixedIp = _fixedPublicIpCtrl.text.trim();
+    final domain = _domainNameCtrl.text.trim();
+
+    if (_internetAccessMode == InternetAccessMode.fixedPublicIp &&
+        !IpResolverClient.isValidIpAddress(fixedIp)) {
+      setState(() => _internetValidationError = null);
+      return;
+    }
+    if (_internetAccessMode == InternetAccessMode.domainName &&
+        !IpResolverClient.isValidDomainName(domain)) {
+      setState(() => _internetValidationError = null);
+      return;
+    }
+    if (_internetAccessMode == InternetAccessMode.dynamicPublicIp &&
+        !IpResolverClient.isValidIpv4Address(_dynamicPublicIp)) {
+      setState(() => _internetValidationError = null);
+      return;
+    }
+
+    final current =
+        ref.read(settingsProvider).valueOrNull ?? _buildDraftSettings();
+    final next = current.copyWith(
+      internetAccessEnabled: true,
+      internetAccessMode: _internetAccessMode,
+      fixedPublicIp: IpResolverClient.extractCleanHost(fixedIp),
+      domainName: IpResolverClient.extractCleanHost(domain),
+      dynamicPublicIp: IpResolverClient.extractCleanHost(_dynamicPublicIp),
+      cameraExternalPorts: ports,
+    );
+
+    final unchanged =
+        current.internetAccessEnabled == next.internetAccessEnabled &&
+            current.internetAccessMode == next.internetAccessMode &&
+            current.fixedPublicIp == next.fixedPublicIp &&
+            current.domainName == next.domainName &&
+            current.dynamicPublicIp == next.dynamicPublicIp &&
+            current.externalPortsSignature == next.externalPortsSignature;
+    if (unchanged) {
+      setState(() {
+        _internetDirty = false;
+        _internetValidationError = null;
+      });
+      return;
+    }
+
+    await _persistSettings(next);
+    if (mounted) {
+      unawaited(_probeExternalCameras(overrideSettings: next));
+    }
   }
 
   Future<void> _runSystemAction(
@@ -163,9 +665,11 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     try {
       await action();
       if (mounted && successMessage != null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(successMessage)),
-        );
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(content: Text(successMessage)),
+          );
       }
     } on DioException catch (e) {
       if (mounted) {
@@ -185,22 +689,19 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
   }
 
   Future<void> _toggleAutoUpdate(bool enabled) async {
-    await _runSystemAction(() async {
-      final pendingCount =
-          await ref.read(openQiaraProvider.notifier).setAutoUpdate(enabled);
-      if (mounted) {
-        final baseMsg = enabled
-            ? 'Mises à jour de la caméra activées.'
-            : 'Mises à jour de la caméra désactivées.';
-        final msg = pendingCount > 0
-            ? '$baseMsg $pendingCount caméra(s) secondaire(s) seront '
-                'synchronisées dès qu\'elles seront joignables.'
-            : baseMsg;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(msg)),
-        );
-      }
-    });
+    final hasSecondaryCameras =
+        ref.read(openQiaraProvider).sensors.any((s) => s.isCamera);
+    final successMessage = enabled
+        ? (hasSecondaryCameras
+            ? 'Mises à jour de la caméra principale activées. Les caméras secondaires suivront automatiquement sa version.'
+            : 'Mises à jour de la caméra activées.')
+        : (hasSecondaryCameras
+            ? 'Mises à jour automatiques de la caméra principale désactivées.'
+            : 'Mises à jour de la caméra désactivées.');
+    await _runSystemAction(
+      () => ref.read(openQiaraProvider.notifier).setAutoUpdate(enabled),
+      successMessage: successMessage,
+    );
   }
 
   Future<void> _toggleHomeKit(bool currentlyEnabled) async {
@@ -257,17 +758,17 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     );
     if (newPassword == null || !mounted) return;
 
-    int pendingSecondaries = 0;
     await _runSystemAction(() async {
-      pendingSecondaries = await ref
+      await ref
           .read(openQiaraProvider.notifier)
           .changeAdminPassword(newPassword);
       if (mounted) {
         _adminPassword = newPassword;
-        final msg = pendingSecondaries > 0
-            ? 'Mot de passe admin mis à jour. '
-                '$pendingSecondaries caméra(s) secondaire(s) seront '
-                'synchronisées dès qu\'elles seront joignables.'
+        final hasSecondaryCameras =
+            ref.read(openQiaraProvider).sensors.any((s) => s.isCamera);
+        final msg = hasSecondaryCameras
+            ? 'Mot de passe admin mis à jour. Les caméras secondaires '
+                'se synchroniseront automatiquement dans la minute.'
             : 'Mot de passe admin mis à jour. Reconnexion en cours...';
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(msg)),
@@ -309,10 +810,770 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     );
   }
 
-  /// Formate l'ID en minuscules sur une seule ligne.
-  String _formatIdSingleLine(String id) {
-    final trimmed = id.trim().toLowerCase();
-    return trimmed.isEmpty ? 'Non configuré' : trimmed;
+  Widget _buildConnectionIcon({
+    required bool? reachable,
+    required bool loading,
+    String? tooltip,
+  }) {
+    if (loading && reachable == null) {
+      return const SizedBox(
+        width: 18,
+        height: 18,
+        child: CircularProgressIndicator(strokeWidth: 2),
+      );
+    }
+    final isConnected = reachable == true;
+    final icon = Icon(
+      isConnected ? Icons.wifi : Icons.wifi_off,
+      color: isConnected ? Colors.green : Colors.orange,
+      size: 20,
+    );
+    return tooltip != null ? Tooltip(message: tooltip, child: icon) : icon;
+  }
+
+  void _toggleSection(String sectionId) {
+    setState(() {
+      _expandedSectionId = _expandedSectionId == sectionId ? null : sectionId;
+    });
+  }
+
+  Widget _buildAccordionCard({
+    required String sectionId,
+    required String title,
+    required ThemeData theme,
+    required ColorScheme scheme,
+    required Color borderColor,
+    bool showBusyIndicator = false,
+    Widget? expandedHeaderAction,
+    required Widget child,
+  }) {
+    final expanded = _expandedSectionId == sectionId;
+    return Card(
+      key: ValueKey('settings_section_$sectionId'),
+      margin: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            key: ValueKey('settings_header_$sectionId'),
+            onTap: () => _toggleSection(sectionId),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      title,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  if (expanded && expandedHeaderAction != null) ...[
+                    expandedHeaderAction,
+                    const SizedBox(width: 4),
+                  ],
+                  Icon(
+                    expanded
+                        ? Icons.keyboard_arrow_up
+                        : Icons.keyboard_arrow_down,
+                    size: 20,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (expanded) ...[
+            if (showBusyIndicator) const LinearProgressIndicator(minHeight: 2),
+            Divider(height: 1, color: borderColor),
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: child,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLocalCamerasCard({
+    required ThemeData theme,
+    required ColorScheme scheme,
+    required Color inputFill,
+    required Color borderColor,
+    required List<Sensor> secondaryCameras,
+    required ButtonStyle Function({
+      required bool enabled,
+      bool danger,
+      EdgeInsetsGeometry? padding,
+    }) settingsButtonStyle,
+  }) {
+    final hasPrimaryIp = _localCameraIp.isNotEmpty;
+
+    Widget buildCameraRow({
+      required String name,
+      required String ipLabel,
+      required bool hasIp,
+      required String reachabilityKey,
+    }) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: inputFill,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: borderColor),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    name,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    ipLabel,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontFamily: hasIp ? 'monospace' : null,
+                      color: hasIp ? scheme.onSurface : scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (_isOnLocalNetwork) ...[
+              const SizedBox(width: 10),
+              _buildConnectionIcon(
+                reachable: _localReachable[reachabilityKey],
+                loading: _localProbeRunning,
+                tooltip: _localReachable[reachabilityKey] == true
+                    ? 'Joignable sur le réseau local'
+                    : 'Injoignable sur le réseau local',
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+
+    return _buildAccordionCard(
+      sectionId: _sectionLocalCameras,
+      title: 'Connexion depuis le domicile',
+      theme: theme,
+      scheme: scheme,
+      borderColor: borderColor,
+      expandedHeaderAction: hasPrimaryIp
+          ? IconButton(
+              tooltip: 'Tester la connexion locale',
+              onPressed: _localProbeRunning ? null : _probeLocalCameras,
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              padding: EdgeInsets.zero,
+              icon: _localProbeRunning
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh, size: 20),
+            )
+          : null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          buildCameraRow(
+            name: 'Caméra principale',
+            ipLabel: hasPrimaryIp ? _localCameraIp : 'Non configurée',
+            hasIp: hasPrimaryIp,
+            reachabilityKey: AppSettings.primaryCameraPortKey,
+          ),
+          ...secondaryCameras.map((cam) {
+            final host = IpResolverClient.extractCleanHost(cam.host ?? '');
+            final hasHost = host.isNotEmpty;
+            return Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: buildCameraRow(
+                name: cam.label,
+                ipLabel: hasHost ? host : 'En attente d\'annonce',
+                hasIp: hasHost,
+                reachabilityKey: cam.sensorKey,
+              ),
+            );
+          }),
+          const SizedBox(height: 14),
+          OutlinedButton.icon(
+            onPressed: _startPrimaryCameraAssociation,
+            style: settingsButtonStyle(
+              enabled: true,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+            ),
+            icon: const Icon(Icons.link, size: 18),
+            label: const FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                'Associer la caméra principale',
+                maxLines: 1,
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildInternetAccessCard({
+    required ThemeData theme,
+    required ColorScheme scheme,
+    required Color inputFill,
+    required Color borderColor,
+    required OutlineInputBorder inputBorder,
+    required List<Sensor> secondaryCameras,
+  }) {
+    final hintColor = scheme.onSurfaceVariant.withValues(alpha: 0.45);
+    final draftSettings = _buildDraftSettings();
+    final fixedIpTrimmed = _fixedPublicIpCtrl.text.trim();
+    final domainTrimmed = _domainNameCtrl.text.trim();
+    final hasValidPublicUrl = draftSettings.hasValidPublicUrl;
+
+    final camerasForNat = <({
+      String key,
+      String name,
+      String localIp,
+      int defaultPort,
+    })>[
+      (
+        key: AppSettings.primaryCameraPortKey,
+        name: 'Caméra principale',
+        localIp: _localCameraIp.isNotEmpty ? _localCameraIp : 'Non configurée',
+        defaultPort: draftSettings.primaryExternalPort,
+      ),
+      ...secondaryCameras.map((cam) {
+        final localIp = IpResolverClient.extractCleanHost(cam.host ?? '');
+        return (
+          key: cam.sensorKey,
+          name: cam.label,
+          localIp: localIp.isNotEmpty ? localIp : 'En attente d\'annonce',
+          defaultPort: draftSettings.externalPortForSecondary(
+            cam,
+            secondaryCameras,
+          ),
+        );
+      }),
+    ];
+
+    int portForKey(String key, int fallback) {
+      final parsed = int.tryParse(_portCtrls[key]?.text.trim() ?? '');
+      if (parsed != null && parsed >= 1 && parsed <= 65535) return parsed;
+      return fallback;
+    }
+
+    return _buildAccordionCard(
+      sectionId: _sectionInternetAccess,
+      title: 'Connexion depuis Internet',
+      theme: theme,
+      scheme: scheme,
+      borderColor: borderColor,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: _internetAccessEnabled,
+            onChanged: _toggleInternetAccess,
+            title: const Text('Accès depuis internet'),
+            subtitle: Text(
+              _internetAccessEnabled
+                  ? 'Les URL publiques sont utilisées pour joindre les caméras.'
+                  : 'Désactivé : utilisation des URL locales uniquement.',
+            ),
+          ),
+          if (_internetAccessEnabled) ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Divider(height: 1, color: borderColor),
+            ),
+            Text(
+              'URL de connexion du domicile',
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 4),
+            RadioGroup<InternetAccessMode>(
+              groupValue: _internetAccessMode,
+              onChanged: (value) {
+                if (value != null) {
+                  unawaited(_selectInternetAccessMode(value));
+                }
+              },
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const RadioListTile<InternetAccessMode>(
+                    value: InternetAccessMode.fixedPublicIp,
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: Text('IP fixe'),
+                  ),
+                  if (_internetAccessMode ==
+                      InternetAccessMode.fixedPublicIp) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: TextFormField(
+                        controller: _fixedPublicIpCtrl,
+                        keyboardType: TextInputType.url,
+                        textInputAction: TextInputAction.done,
+                        decoration: InputDecoration(
+                          labelText: 'IP publique fixe',
+                          hintText: '203.0.113.42',
+                          hintStyle: TextStyle(color: hintColor),
+                          filled: true,
+                          fillColor: inputFill,
+                          border: inputBorder,
+                          enabledBorder: inputBorder,
+                          suffixIcon: _publicIpLoading && fixedIpTrimmed.isEmpty
+                              ? const Padding(
+                                  padding: EdgeInsets.all(12),
+                                  child: SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  ),
+                                )
+                              : IconButton(
+                                  tooltip: 'Détecter mon IP publique',
+                                  icon: const Icon(
+                                    Icons.my_location,
+                                    size: 18,
+                                  ),
+                                  onPressed: _publicIpLoading
+                                      ? null
+                                      : () {
+                                          _fixedPublicIpCtrl.clear();
+                                          unawaited(
+                                            _fetchPublicIpForCurrentMode(
+                                              autoSaveWhenValid: true,
+                                            ),
+                                          );
+                                        },
+                                ),
+                          errorText: fixedIpTrimmed.isNotEmpty &&
+                                  !IpResolverClient.isValidIpAddress(
+                                    fixedIpTrimmed,
+                                  )
+                              ? 'Adresse IP invalide'
+                              : null,
+                        ),
+                        onChanged: (_) {
+                          setState(() {
+                            _internetDirty = true;
+                            _internetValidationError = null;
+                          });
+                          unawaited(_applyInternetConfigIfValid());
+                        },
+                        onFieldSubmitted: (_) =>
+                            unawaited(_applyInternetConfigIfValid()),
+                      ),
+                    ),
+                  ],
+                  const RadioListTile<InternetAccessMode>(
+                    value: InternetAccessMode.domainName,
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: Text('Nom de domaine'),
+                  ),
+                  if (_internetAccessMode == InternetAccessMode.domainName) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: TextFormField(
+                        controller: _domainNameCtrl,
+                        keyboardType: TextInputType.url,
+                        textInputAction: TextInputAction.done,
+                        decoration: InputDecoration(
+                          labelText: 'Nom de domaine',
+                          hintText: 'maison.exemple.fr',
+                          hintStyle: TextStyle(color: hintColor),
+                          filled: true,
+                          fillColor: inputFill,
+                          border: inputBorder,
+                          enabledBorder: inputBorder,
+                          errorText: domainTrimmed.isNotEmpty &&
+                                  !IpResolverClient.isValidDomainName(
+                                    domainTrimmed,
+                                  )
+                              ? 'Nom de domaine invalide'
+                              : null,
+                        ),
+                        onChanged: (_) {
+                          setState(() {
+                            _internetDirty = true;
+                            _internetValidationError = null;
+                          });
+                          unawaited(_applyInternetConfigIfValid());
+                        },
+                        onFieldSubmitted: (_) =>
+                            unawaited(_applyInternetConfigIfValid()),
+                      ),
+                    ),
+                  ],
+                  const RadioListTile<InternetAccessMode>(
+                    value: InternetAccessMode.dynamicPublicIp,
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: Text(
+                      'IP dynamique : (mise à jour auto depuis le domicile)',
+                    ),
+                  ),
+                  if (_internetAccessMode ==
+                      InternetAccessMode.dynamicPublicIp) ...[
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: inputFill,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: borderColor),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  _dynamicPublicIp.isNotEmpty
+                                      ? 'Dernière IP : $_dynamicPublicIp'
+                                      : _publicIpLoading
+                                          ? 'Détection de l\'IP publique...'
+                                          : 'IP publique non détectée',
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    fontFamily: _dynamicPublicIp.isNotEmpty
+                                        ? 'monospace'
+                                        : null,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  'Mise à jour automatiquement dès que le téléphone est sur le réseau du domicile.',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            key: const ValueKey('refresh_dynamic_ip_button'),
+                            tooltip: _isOnLocalNetwork
+                                ? 'Actualiser l\'IP publique'
+                                : 'Disponible uniquement sur le réseau local du domicile',
+                            onPressed: (_publicIpLoading || !_isOnLocalNetwork)
+                                ? null
+                                : () => _fetchPublicIpForCurrentMode(
+                                      autoSaveWhenValid: true,
+                                    ),
+                            icon: _publicIpLoading
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.refresh, size: 18),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (_publicIpLookupError != null) ...[
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  _publicIpLookupError!,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.error,
+                  ),
+                ),
+              ),
+            ],
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Divider(height: 1, color: borderColor),
+            ),
+            Text(
+              'Configuration de la box ou du routeur',
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Veuillez paramétrer les redirections de port suivantes dans votre routeur',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+                height: 1.35,
+              ),
+            ),
+            const SizedBox(height: 10),
+            ...camerasForNat.map((cam) {
+              final ctrl = _portCtrls.putIfAbsent(
+                cam.key,
+                () => TextEditingController(text: cam.defaultPort.toString()),
+              );
+              return Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: inputFill,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: borderColor),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      cam.name,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Port externe',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                        SizedBox(
+                          width: 96,
+                          child: TextFormField(
+                            key: ValueKey('nat_port_${cam.key}'),
+                            controller: ctrl,
+                            keyboardType: TextInputType.number,
+                            textAlign: TextAlign.end,
+                            maxLength: 5,
+                            inputFormatters: [
+                              FilteringTextInputFormatter.digitsOnly,
+                            ],
+                            decoration: InputDecoration(
+                              counterText: '',
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 8,
+                              ),
+                              border: inputBorder,
+                              enabledBorder: inputBorder,
+                            ),
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              fontFamily: 'monospace',
+                              fontWeight: FontWeight.w600,
+                            ),
+                            onChanged: (_) {
+                              setState(() {
+                                _internetDirty = true;
+                                _internetValidationError = null;
+                              });
+                              unawaited(_applyInternetConfigIfValid());
+                            },
+                            onFieldSubmitted: (_) =>
+                                unawaited(_applyInternetConfigIfValid()),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Port interne',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          '80',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            fontFamily: 'monospace',
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Text(
+                          'Équipement',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            cam.localIp,
+                            textAlign: TextAlign.end,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              fontFamily: 'monospace',
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Protocole',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          'TCP',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            }),
+            if (_internetValidationError != null) ...[
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Text(
+                  _internetValidationError!,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.error,
+                  ),
+                ),
+              ),
+            ],
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Divider(height: 1, color: borderColor),
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Test de connexion externe',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Tester la connexion externe',
+                  onPressed: (_externalProbeRunning || !hasValidPublicUrl)
+                      ? null
+                      : () => _probeExternalCameras(),
+                  icon: _externalProbeRunning
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh, size: 20),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            ...camerasForNat.map((cam) {
+              final port = portForKey(cam.key, cam.defaultPort);
+              final publicHost = draftSettings.activePublicHost;
+              final publicUrl = publicHost.isNotEmpty
+                  ? IpResolverClient.buildExternalCameraBaseUrl(
+                      publicHost,
+                      port: port,
+                    )
+                  : null;
+              return Container(
+                margin: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: inputFill,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: borderColor),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            cam.name,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            publicUrl ?? 'URL publique non définie',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              fontFamily:
+                                  publicUrl != null ? 'monospace' : null,
+                              color: publicUrl != null
+                                  ? scheme.onSurface
+                                  : scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    _buildConnectionIcon(
+                      reachable: publicUrl != null
+                          ? _externalReachable[cam.key]
+                          : false,
+                      loading: _externalProbeRunning && publicUrl != null,
+                      tooltip: _externalReachable[cam.key] == true
+                          ? 'Joignable depuis Internet'
+                          : 'Injoignable depuis Internet',
+                    ),
+                  ],
+                ),
+              );
+            }),
+          ],
+        ],
+      ),
+    );
   }
 
   @override
@@ -322,28 +1583,77 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     final isDark = theme.brightness == Brightness.dark;
     final appState = ref.watch(openQiaraProvider);
     final isConfigured = appState.connection != ConnectionStatus.unconfigured;
+    final secondaryCameras = _secondaryCameras(appState.sensors);
+
+    final secondarySig =
+        secondaryCameras.map((c) => '${c.sensorKey}:${c.host ?? ""}').join('|');
+    if (secondarySig != _lastSecondarySignature) {
+      _lastSecondarySignature = secondarySig;
+      _syncPortControllers(_buildDraftSettings(), secondaryCameras);
+      if (_localCameraIp.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          unawaited(_probeLocalCameras());
+          if (_internetAccessEnabled &&
+              _buildDraftSettings().hasValidPublicUrl) {
+            unawaited(_probeExternalCameras());
+          }
+        });
+      }
+    }
 
     ref.listen<AsyncValue<AppSettings>>(settingsProvider, (_, next) {
       final loaded = next.valueOrNull;
       if (loaded == null) return;
       final loadedLocalIp = loaded.knownLocalCameraIp;
       final changed = !_hydrated ||
-          _serverId != loaded.serverId ||
           _adminPassword != loaded.adminPassword ||
           _backgroundMonitoring != loaded.backgroundMonitoring ||
-          _connectionMode != loaded.connectionMode ||
-          _directBaseUrl != loaded.directBaseUrl ||
-          _localCameraIp != loadedLocalIp;
+          _localCameraIp != loadedLocalIp ||
+          _internetAccessEnabled != loaded.internetAccessEnabled ||
+          _internetAccessMode != loaded.internetAccessMode ||
+          _dynamicPublicIp != loaded.dynamicPublicIp ||
+          (!_internetDirty &&
+              (_fixedPublicIpCtrl.text.trim() != loaded.fixedPublicIp ||
+                  _domainNameCtrl.text.trim() != loaded.domainName ||
+                  _cameraExternalPorts.length !=
+                      loaded.cameraExternalPorts.length ||
+                  _cameraExternalPorts.entries.any(
+                    (e) => loaded.cameraExternalPorts[e.key] != e.value,
+                  )));
       if (changed) {
+        final localIpChanged = _localCameraIp != loadedLocalIp;
+        final internetChanged =
+            _internetAccessEnabled != loaded.internetAccessEnabled ||
+                _internetAccessMode != loaded.internetAccessMode ||
+                _dynamicPublicIp != loaded.dynamicPublicIp;
         _hydrated = true;
         setState(() {
-          _serverId = loaded.serverId;
           _adminPassword = loaded.adminPassword;
           _backgroundMonitoring = loaded.backgroundMonitoring;
-          _connectionMode = loaded.connectionMode;
-          _directBaseUrl = loaded.directBaseUrl;
           _localCameraIp = loadedLocalIp;
+          _internetAccessEnabled = loaded.internetAccessEnabled;
+          _internetAccessMode = loaded.internetAccessMode;
+          _dynamicPublicIp = loaded.dynamicPublicIp;
+          if (!_internetDirty) {
+            _fixedPublicIpCtrl.text = loaded.fixedPublicIp;
+            _domainNameCtrl.text = loaded.domainName;
+            _cameraExternalPorts = Map<String, int>.from(
+              loaded.cameraExternalPorts,
+            );
+          }
         });
+        _syncPortControllers(loaded, secondaryCameras, force: true);
+        if (localIpChanged &&
+            loadedLocalIp.isNotEmpty &&
+            !_associationDialogOpen) {
+          unawaited(_probeLocalCameras());
+        }
+        if (internetChanged &&
+            loaded.internetAccessEnabled &&
+            loaded.hasValidPublicUrl) {
+          unawaited(_probeExternalCameras(overrideSettings: loaded));
+        }
       }
     });
 
@@ -402,12 +1712,6 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     }
 
     final canUseSystemActions = isConfigured && !_systemBusy;
-    final hasServerId = _serverId.trim().isNotEmpty;
-    final cameraUrl = (appState.resolvedBaseUrl != null &&
-            appState.resolvedBaseUrl!.trim().isNotEmpty)
-        ? appState.resolvedBaseUrl!.trim()
-        : _directBaseUrl.trim();
-    final hasCameraUrl = cameraUrl.isNotEmpty;
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -419,220 +1723,42 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
           ),
         ),
         const SizedBox(height: 16),
-        Card(
-          margin: EdgeInsets.zero,
-          child: Padding(
-            padding: const EdgeInsets.all(16),
+        _buildLocalCamerasCard(
+          theme: theme,
+          scheme: scheme,
+          inputFill: inputFill,
+          borderColor: borderColor,
+          secondaryCameras: secondaryCameras,
+          settingsButtonStyle: settingsButtonStyle,
+        ),
+        const SizedBox(height: 12),
+        _buildInternetAccessCard(
+          theme: theme,
+          scheme: scheme,
+          inputFill: inputFill,
+          borderColor: borderColor,
+          inputBorder: inputBorder,
+          secondaryCameras: secondaryCameras,
+        ),
+        const SizedBox(height: 12),
+        _buildAccordionCard(
+          sectionId: _sectionSiren,
+          title: 'Sirène',
+          theme: theme,
+          scheme: scheme,
+          borderColor: borderColor,
+          showBusyIndicator: _systemBusy,
+          child: Form(
+            key: _sirenFormKey,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(
-                  'Connexion OpenQiara',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 14),
-                InputDecorator(
-                  decoration: InputDecoration(
-                    labelText: 'ID de la caméra OpenQiara',
-                    filled: true,
-                    fillColor: inputFill,
-                    border: inputBorder,
-                    enabledBorder: inputBorder,
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 12,
-                    ),
-                  ),
-                  child: Center(
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.center,
-                      child: Text(
-                        _formatIdSingleLine(_serverId),
-                        maxLines: 1,
-                        softWrap: false,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontFamily: hasServerId ? 'monospace' : null,
-                          fontSize: 16,
-                          fontWeight:
-                              hasServerId ? FontWeight.w600 : FontWeight.w400,
-                          color: hasServerId
-                              ? scheme.onSurface
-                              : scheme.onSurfaceVariant,
-                          height: 1.3,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 14),
-                InputDecorator(
-                  decoration: InputDecoration(
-                    labelText: 'URL de la caméra OpenQiara',
-                    filled: true,
-                    fillColor: inputFill,
-                    border: inputBorder,
-                    enabledBorder: inputBorder,
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 12,
-                    ),
-                  ),
-                  child: Center(
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.center,
-                      child: Text(
-                        hasCameraUrl ? cameraUrl : 'Non configurée',
-                        maxLines: 1,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontFamily: hasCameraUrl ? 'monospace' : null,
-                          fontSize: 16,
-                          fontWeight:
-                              hasCameraUrl ? FontWeight.w600 : FontWeight.w400,
-                          color: hasCameraUrl
-                              ? scheme.onSurface
-                              : scheme.onSurfaceVariant,
-                          height: 1.3,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                if (_connectionMode == CameraConnectionMode.dynamicIdIpOq &&
-                    hasCameraUrl) ...[
-                  const SizedBox(height: 8),
-                  Text.rich(
-                    TextSpan(
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                        height: 1.35,
-                      ),
-                      children: const [
-                        TextSpan(
-                          text: 'Mise à jour automatique de l\'URL activée.\n',
-                          style: TextStyle(color: dangerRed),
-                        ),
-                        TextSpan(
-                          text: 'Ré-associer la caméra OpenQiara pour arrêter.',
-                        ),
-                      ],
-                    ),
-                    textAlign: TextAlign.center,
-                  ),
-                ],
-                const SizedBox(height: 14),
-                OutlinedButton.icon(
-                  onPressed: _startCameraAssociation,
-                  style: settingsButtonStyle(
-                    enabled: true,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                  ),
-                  icon: const Icon(Icons.link, size: 18),
-                  label: const FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Text(
-                      'Associer la caméra OpenQiara',
-                      maxLines: 1,
-                      style: TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 16),
-        Card(
-          margin: EdgeInsets.zero,
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (_systemBusy) const LinearProgressIndicator(minHeight: 2),
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Form(
-                  key: _sirenFormKey,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Text(
-                        'Sirène',
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(height: 14),
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Expanded(
-                            child: TextFormField(
-                              controller: _armingDelayCtrl,
-                              enabled: canUseSystemActions,
-                              keyboardType: TextInputType.number,
-                              maxLength: 3,
-                              inputFormatters: [
-                                FilteringTextInputFormatter.digitsOnly,
-                              ],
-                              decoration: InputDecoration(
-                                counterText: '',
-                                labelText: 'Délai de sortie',
-                                helperText: '0 à 255 s',
-                                suffixText: 's',
-                                filled: true,
-                                fillColor: inputFill,
-                                border: inputBorder,
-                                enabledBorder: inputBorder,
-                              ),
-                              validator: (v) {
-                                final n = int.tryParse(v?.trim() ?? '');
-                                if (n == null || n < 0 || n > 255) {
-                                  return '0 à 255 s';
-                                }
-                                return null;
-                              },
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: TextFormField(
-                              controller: _pendingDelayCtrl,
-                              enabled: canUseSystemActions,
-                              keyboardType: TextInputType.number,
-                              maxLength: 3,
-                              inputFormatters: [
-                                FilteringTextInputFormatter.digitsOnly,
-                              ],
-                              decoration: InputDecoration(
-                                counterText: '',
-                                labelText: 'Délai d\'entrée',
-                                helperText: '0 à 255 s',
-                                suffixText: 's',
-                                filled: true,
-                                fillColor: inputFill,
-                                border: inputBorder,
-                                enabledBorder: inputBorder,
-                              ),
-                              validator: (v) {
-                                final n = int.tryParse(v?.trim() ?? '');
-                                if (n == null || n < 0 || n > 255) {
-                                  return '0 à 255 s';
-                                }
-                                return null;
-                              },
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      TextFormField(
-                        controller: _wailDurationCtrl,
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: TextFormField(
+                        controller: _armingDelayCtrl,
                         enabled: canUseSystemActions,
                         keyboardType: TextInputType.number,
                         maxLength: 3,
@@ -641,8 +1767,8 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
                         ],
                         decoration: InputDecoration(
                           counterText: '',
-                          labelText: 'Durée de l\'alarme',
-                          helperText: '1 à 510 s (comptée par pas de 2 s)',
+                          labelText: 'Délai de sortie',
+                          helperText: '0 à 255 s',
                           suffixText: 's',
                           filled: true,
                           fillColor: inputFill,
@@ -651,199 +1777,241 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
                         ),
                         validator: (v) {
                           final n = int.tryParse(v?.trim() ?? '');
-                          if (n == null || n < 1 || n > 510) {
-                            return '1 à 510 s';
+                          if (n == null || n < 0 || n > 255) {
+                            return '0 à 255 s';
                           }
                           return null;
                         },
                       ),
-                      const SizedBox(height: 12),
-                      OutlinedButton.icon(
-                        onPressed:
-                            canUseSystemActions ? _saveSirenTimings : null,
-                        style: settingsButtonStyle(
-                          enabled: canUseSystemActions,
-                        ),
-                        icon: const Icon(Icons.timer_outlined, size: 18),
-                        label: const Text(
-                          'Enregistrer les délais',
-                          style: TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 12),
-                        child: Divider(height: 1, color: borderColor),
-                      ),
-                      SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        value: sirenCfg.delayBeeps,
-                        onChanged: (canUseSystemActions &&
-                                !isSirenLocked &&
-                                !sirenCfg.sirenDisabled)
-                            ? _toggleSirenDelayBeeps
-                            : null,
-                        title: const Text('Bip délais'),
-                        subtitle: const Text(
-                          'Active les bips pendant les délais d\'entrée et de sortie',
-                        ),
-                      ),
-                      SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        value: sirenCfg.sirenDisabled,
-                        onChanged: (canUseSystemActions && !isSirenLocked)
-                            ? _toggleSirenDisabled
-                            : null,
-                        title: const Text('Désactiver la sirène'),
-                        subtitle: const Text(
-                          'Désactive complètement la sirène (bips et alarme)',
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      OutlinedButton.icon(
-                        onPressed: (canUseSystemActions && !isSirenLocked)
-                            ? _testSiren
-                            : null,
-                        style: settingsButtonStyle(
-                          enabled: canUseSystemActions && !isSirenLocked,
-                        ),
-                        icon: const Icon(Icons.volume_up_outlined),
-                        label: const Text(
-                          'Tester la sirène',
-                          style: TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                      ),
-                      if (isSirenLocked) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          'Désarmez l\'alarme pour modifier ces options ou tester la sirène.',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 16),
-        Card(
-          margin: EdgeInsets.zero,
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (_systemBusy) const LinearProgressIndicator(minHeight: 2),
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text(
-                      'Système',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
                     ),
-                    const SizedBox(height: 10),
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Version d\'openqiarad',
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Text(
-                            appState.status?.version ?? '—',
-                            textAlign: TextAlign.end,
-                            softWrap: true,
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              fontFamily: 'monospace',
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      value: _backgroundMonitoring,
-                      onChanged: _toggleBackgroundMonitoring,
-                      title: const Text('Exécution en arrière-plan (Android)'),
-                      subtitle: const Text(
-                        'Réception des alarmes même écran verrouillé',
-                      ),
-                    ),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      value: appState.autoUpdateEnabled ?? false,
-                      onChanged:
-                          canUseSystemActions ? _toggleAutoUpdate : null,
-                      title: const Text(
-                        'Activer les mises à jour de la caméra',
-                      ),
-                      subtitle: const Text(
-                        'Vérifie toutes les 6 h et installe uniquement alarme désarmée',
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 10),
-                      child: Divider(height: 1, color: borderColor),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: canUseSystemActions
-                          ? () =>
-                              _toggleHomeKit(appState.homeKitEnabled == true)
-                          : null,
-                      style: settingsButtonStyle(
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TextFormField(
+                        controller: _pendingDelayCtrl,
                         enabled: canUseSystemActions,
-                        danger: true,
-                      ),
-                      icon: const Icon(Icons.home_outlined),
-                      label: Text(
-                        appState.homeKitEnabled == true
-                            ? 'Désactiver HomeKit'
-                            : 'Activer HomeKit',
-                        style: const TextStyle(fontWeight: FontWeight.w600),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    OutlinedButton.icon(
-                      onPressed: canUseSystemActions
-                          ? _showChangeAdminPasswordDialog
-                          : null,
-                      style: settingsButtonStyle(
-                        enabled: canUseSystemActions,
-                        danger: true,
-                      ),
-                      icon: const Icon(Icons.lock_reset),
-                      label: const Text(
-                        'Changer le mot de passe admin',
-                        style: TextStyle(fontWeight: FontWeight.w600),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    OutlinedButton.icon(
-                      onPressed:
-                          canUseSystemActions ? _confirmRebootCamera : null,
-                      style: settingsButtonStyle(
-                        enabled: canUseSystemActions,
-                        danger: true,
-                      ),
-                      icon: const Icon(Icons.restart_alt),
-                      label: const Text(
-                        'Redémarrer la caméra',
-                        style: TextStyle(fontWeight: FontWeight.w600),
+                        keyboardType: TextInputType.number,
+                        maxLength: 3,
+                        inputFormatters: [
+                          FilteringTextInputFormatter.digitsOnly,
+                        ],
+                        decoration: InputDecoration(
+                          counterText: '',
+                          labelText: 'Délai d\'entrée',
+                          helperText: '0 à 255 s',
+                          suffixText: 's',
+                          filled: true,
+                          fillColor: inputFill,
+                          border: inputBorder,
+                          enabledBorder: inputBorder,
+                        ),
+                        validator: (v) {
+                          final n = int.tryParse(v?.trim() ?? '');
+                          if (n == null || n < 0 || n > 255) {
+                            return '0 à 255 s';
+                          }
+                          return null;
+                        },
                       ),
                     ),
                   ],
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _wailDurationCtrl,
+                  enabled: canUseSystemActions,
+                  keyboardType: TextInputType.number,
+                  maxLength: 3,
+                  inputFormatters: [
+                    FilteringTextInputFormatter.digitsOnly,
+                  ],
+                  decoration: InputDecoration(
+                    counterText: '',
+                    labelText: 'Durée de l\'alarme',
+                    helperText: '1 à 510 s (comptée par pas de 2 s)',
+                    suffixText: 's',
+                    filled: true,
+                    fillColor: inputFill,
+                    border: inputBorder,
+                    enabledBorder: inputBorder,
+                  ),
+                  validator: (v) {
+                    final n = int.tryParse(v?.trim() ?? '');
+                    if (n == null || n < 1 || n > 510) {
+                      return '1 à 510 s';
+                    }
+                    return null;
+                  },
+                ),
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  onPressed: canUseSystemActions ? _saveSirenTimings : null,
+                  style: settingsButtonStyle(
+                    enabled: canUseSystemActions,
+                  ),
+                  icon: const Icon(Icons.timer_outlined, size: 18),
+                  label: const Text(
+                    'Enregistrer les délais',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  child: Divider(height: 1, color: borderColor),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: sirenCfg.delayBeeps,
+                  onChanged: (canUseSystemActions &&
+                          !isSirenLocked &&
+                          !sirenCfg.sirenDisabled)
+                      ? _toggleSirenDelayBeeps
+                      : null,
+                  title: const Text('Bip délais'),
+                  subtitle: const Text(
+                    'Active les bips pendant les délais d\'entrée et de sortie',
+                  ),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: sirenCfg.sirenDisabled,
+                  onChanged: (canUseSystemActions && !isSirenLocked)
+                      ? _toggleSirenDisabled
+                      : null,
+                  title: const Text('Désactiver la sirène'),
+                  subtitle: const Text(
+                    'Désactive complètement la sirène (bips et alarme)',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  onPressed: (canUseSystemActions && !isSirenLocked)
+                      ? _testSiren
+                      : null,
+                  style: settingsButtonStyle(
+                    enabled: canUseSystemActions && !isSirenLocked,
+                  ),
+                  icon: const Icon(Icons.volume_up_outlined),
+                  label: const Text(
+                    'Tester la sirène',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                if (isSirenLocked) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    'Désarmez l\'alarme pour modifier ces options ou tester la sirène.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        _buildAccordionCard(
+          sectionId: _sectionSystem,
+          title: 'Système',
+          theme: theme,
+          scheme: scheme,
+          borderColor: borderColor,
+          showBusyIndicator: _systemBusy,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Version d\'openqiarad',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      appState.status?.version ?? '—',
+                      textAlign: TextAlign.end,
+                      softWrap: true,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontFamily: 'monospace',
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                value: _backgroundMonitoring,
+                onChanged: _toggleBackgroundMonitoring,
+                title: const Text('Exécution en arrière-plan (Android)'),
+                subtitle: const Text(
+                  'Réception des alarmes même écran verrouillé',
+                ),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                value: appState.autoUpdateEnabled ?? false,
+                onChanged: canUseSystemActions ? _toggleAutoUpdate : null,
+                title: const Text(
+                  'Activer les mises à jour de la caméra',
+                ),
+                subtitle: Text(
+                  appState.sensors.any((s) => s.isCamera)
+                      ? 'Vérifie toutes les 6 h et installe alarme désarmée. '
+                          'Les caméras secondaires suivent automatiquement la version de la caméra principale.'
+                      : 'Vérifie toutes les 6 h et installe uniquement alarme désarmée',
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                child: Divider(height: 1, color: borderColor),
+              ),
+              OutlinedButton.icon(
+                onPressed: canUseSystemActions
+                    ? () => _toggleHomeKit(appState.homeKitEnabled == true)
+                    : null,
+                style: settingsButtonStyle(
+                  enabled: canUseSystemActions,
+                  danger: true,
+                ),
+                icon: const Icon(Icons.home_outlined),
+                label: Text(
+                  appState.homeKitEnabled == true
+                      ? 'Désactiver HomeKit'
+                      : 'Activer HomeKit',
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed:
+                    canUseSystemActions ? _showChangeAdminPasswordDialog : null,
+                style: settingsButtonStyle(
+                  enabled: canUseSystemActions,
+                  danger: true,
+                ),
+                icon: const Icon(Icons.lock_reset),
+                label: const Text(
+                  'Changer le mot de passe admin',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: canUseSystemActions ? _confirmRebootCamera : null,
+                style: settingsButtonStyle(
+                  enabled: canUseSystemActions,
+                  danger: true,
+                ),
+                icon: const Icon(Icons.restart_alt),
+                label: const Text(
+                  'Redémarrer la caméra',
+                  style: TextStyle(fontWeight: FontWeight.w600),
                 ),
               ),
             ],
@@ -855,57 +2023,33 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
 }
 
 class CameraAssociationResult {
-  final String serverId;
   final String adminPassword;
-  final CameraConnectionMode connectionMode;
-  final String directBaseUrl;
   final String localCameraIp;
-  final int? externalPort;
-  final bool? autoUpdate;
 
   const CameraAssociationResult({
-    required this.serverId,
     required this.adminPassword,
-    required this.connectionMode,
-    required this.directBaseUrl,
     required this.localCameraIp,
-    this.externalPort,
-    this.autoUpdate,
   });
 }
 
-/// Indique si le parcours d'association doit être lancé automatiquement au démarrage
-/// (aucune URL de caméra configurée ni résoluble).
+/// Indique si l'association de la caméra principale doit être lancée
+/// automatiquement au démarrage (aucune IP locale configurée).
 bool shouldLaunchAssociationOnStartup(AppSettings settings) =>
     !settings.isConfigured;
 
-/// Ouvre la popup du parcours d'association de la caméra OpenQiara
-/// (caméra principale ou caméra secondaire lorsque [isSecondary] vaut `true`).
+/// Ouvre la popup simplifiée d'association de la caméra principale
+/// (IP locale avec recherche automatique + mot de passe admin).
 Future<CameraAssociationResult?> showCameraAssociationDialog(
   BuildContext context, {
   String adminPassword = '',
   String initialLocalIp = '',
-  bool isSecondary = false,
-  int externalPort = IpResolverClient.openQiaraPort,
-  bool? primaryAutoUpdate,
-  String primaryServerId = '',
-  String primaryLocalIp = '',
-  Set<String> secondaryServerIds = const {},
-  Set<String> secondaryLocalIps = const {},
 }) {
   return showDialog<CameraAssociationResult>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => _AssociateCameraDialog(
+    builder: (_) => _AssociatePrimaryCameraDialog(
       adminPassword: adminPassword,
       initialLocalIp: initialLocalIp,
-      isSecondary: isSecondary,
-      externalPort: externalPort,
-      primaryAutoUpdate: primaryAutoUpdate,
-      primaryServerId: primaryServerId,
-      primaryLocalIp: primaryLocalIp,
-      secondaryServerIds: secondaryServerIds,
-      secondaryLocalIps: secondaryLocalIps,
     ),
   );
 }
@@ -918,175 +2062,56 @@ Future<String?> showChangeAdminPasswordDialog(BuildContext context) {
   );
 }
 
-enum _AssociationStep {
-  enterId,
-  checkCameraConnection,
+enum _PrimaryAssociationStep {
+  localConnection,
   adminPassword,
-  connectionMode,
-  natPortForwarding,
-  declareId,
 }
 
-class _AssociateCameraDialog extends ConsumerStatefulWidget {
+class _AssociatePrimaryCameraDialog extends ConsumerStatefulWidget {
   final String adminPassword;
   final String initialLocalIp;
-  final bool isSecondary;
-  final int externalPort;
-  final bool? primaryAutoUpdate;
-  final String primaryServerId;
-  final String primaryLocalIp;
-  final Set<String> secondaryServerIds;
-  final Set<String> secondaryLocalIps;
 
-  const _AssociateCameraDialog({
+  const _AssociatePrimaryCameraDialog({
     required this.adminPassword,
     this.initialLocalIp = '',
-    this.isSecondary = false,
-    this.externalPort = IpResolverClient.openQiaraPort,
-    this.primaryAutoUpdate,
-    this.primaryServerId = '',
-    this.primaryLocalIp = '',
-    this.secondaryServerIds = const {},
-    this.secondaryLocalIps = const {},
   });
 
   @override
-  ConsumerState<_AssociateCameraDialog> createState() =>
-      _AssociateCameraDialogState();
+  ConsumerState<_AssociatePrimaryCameraDialog> createState() =>
+      _AssociatePrimaryCameraDialogState();
 }
 
-class _AssociateCameraDialogState
-    extends ConsumerState<_AssociateCameraDialog> {
+class _AssociatePrimaryCameraDialogState
+    extends ConsumerState<_AssociatePrimaryCameraDialog> {
   static const String _defaultLocalUrl = 'http://openqiara.local';
 
-  final _fixedIpCtrl = TextEditingController();
-  final _domainCtrl = TextEditingController();
-  final _idCtrl = TextEditingController();
   late final TextEditingController _localIpCtrl = TextEditingController(
-    text: widget.isSecondary
-        ? ''
-        : IpResolverClient.extractCleanHost(widget.initialLocalIp),
+    text: IpResolverClient.extractCleanHost(widget.initialLocalIp),
   );
-  final _step3FormKey = GlobalKey<FormState>();
+  final _passwordFormKey = GlobalKey<FormState>();
   final _newAdminPasswordCtrl = TextEditingController();
   final _confirmAdminPasswordCtrl = TextEditingController();
   final _existingAdminPasswordCtrl = TextEditingController();
 
-  _AssociationStep _step = _AssociationStep.enterId;
+  _PrimaryAssociationStep _step = _PrimaryAssociationStep.localConnection;
   bool _cancelled = false;
 
-  // Étape 1 : ID caméra
-  String _validatedId = '';
-
-  // Étape 2 : vérification de connectivité locale
-  bool _step2Busy = false;
-  String? _step2Error;
+  bool _connectBusy = false;
+  String? _connectError;
   String? _localIpValidationError;
   String _validatedLocalCameraIp = '';
   String _validatedLocalCameraUrl = '';
 
-  // Étape 3 : mot de passe admin (création si absent, saisie si configuré)
-  bool _step3CreatePasswordMode = false;
-  bool _step3Busy = false;
-  String? _step3Error;
-  String? _step4InfoMessage;
+  bool _createPasswordMode = false;
+  bool _passwordBusy = false;
+  String? _passwordError;
   bool _obscureNewAdminPassword = true;
   bool _obscureConfirmAdminPassword = true;
   bool _obscureExistingAdminPassword = true;
-  late String _validatedAdminPassword = widget.adminPassword;
-  bool? _syncedAutoUpdate;
-
-  // Étape 4 : choix du mode de connexion (4 options)
-  CameraConnectionMode? _selectedMode;
-  bool _publicIpLookupStarted = false;
-  bool _publicIpLoading = false;
-  String? _detectedPublicIp;
-
-  // Étape 6 : déclaration OpenQiara / finalisation
-  bool _step4Busy = false;
-  bool _step4Success = false;
-  String? _step4Error;
-  CameraConnectionMode _finalMode = CameraConnectionMode.dynamicIdIpOq;
-  String _finalDirectBaseUrl = '';
-  int? _finalExternalPort;
-
-  String get _normalizedPrimaryId =>
-      IpResolverClient.normalizeServerId(widget.primaryServerId);
-
-  String get _normalizedPrimaryLocalIp =>
-      IpResolverClient.extractCleanHost(widget.primaryLocalIp).toLowerCase();
-
-  Set<String> get _normalizedSecondaryIds => widget.secondaryServerIds
-      .map(IpResolverClient.normalizeServerId)
-      .where((id) => id.isNotEmpty)
-      .toSet();
-
-  Set<String> get _normalizedSecondaryLocalIps => widget.secondaryLocalIps
-      .map((ip) => IpResolverClient.extractCleanHost(ip).toLowerCase())
-      .where((ip) => ip.isNotEmpty)
-      .toSet();
-
-  bool get _isIdValid => IpResolverClient.isValidServerId(_idCtrl.text);
-
-  String? get _duplicateIdError {
-    if (!_isIdValid) return null;
-    final normalized = IpResolverClient.normalizeServerId(_idCtrl.text);
-    if (!widget.isSecondary) {
-      if (_normalizedSecondaryIds.contains(normalized)) {
-        return 'Identifiant d\'une caméra secondaire associée. '
-            'Supprimer la caméra secondaire dans l\'onglet Caméras, et recommencer';
-      }
-      return null;
-    }
-    if (_normalizedPrimaryId.isNotEmpty && normalized == _normalizedPrimaryId) {
-      return 'Identifiant de la caméra principale, opération impossible';
-    }
-    if (_normalizedSecondaryIds.contains(normalized)) {
-      return 'Identifiant d\'une caméra secondaire déjà associée, opération impossible';
-    }
-    return null;
-  }
-
-  String? _duplicateLocalIpErrorFor(String rawIp) {
-    final cleanIp = IpResolverClient.extractCleanHost(rawIp).toLowerCase();
-    if (cleanIp.isEmpty) return null;
-    if (!widget.isSecondary) {
-      if (_normalizedSecondaryLocalIps.contains(cleanIp)) {
-        return 'IP locale d\'une caméra secondaire associée. '
-            'Supprimer la caméra secondaire dans l\'onglet Caméras, et recommencer';
-      }
-      return null;
-    }
-    if (_normalizedPrimaryLocalIp.isNotEmpty &&
-        cleanIp == _normalizedPrimaryLocalIp) {
-      return 'IP locale de la caméra principale, opération impossible';
-    }
-    if (_normalizedSecondaryLocalIps.contains(cleanIp)) {
-      return 'IP locale d\'une caméra secondaire déjà associée, opération impossible';
-    }
-    return null;
-  }
-
-  bool get _isDuplicateId => _duplicateIdError != null;
-
-  bool get _canValidateStep1 => _isIdValid && !_isDuplicateId;
-
-  bool get _isStep4ModeValid => switch (_selectedMode) {
-        CameraConnectionMode.localOnly => true,
-        CameraConnectionMode.fixedPublicIp =>
-          IpResolverClient.isValidIpAddress(_fixedIpCtrl.text),
-        CameraConnectionMode.domainName =>
-          IpResolverClient.isValidDomainName(_domainCtrl.text),
-        CameraConnectionMode.dynamicIdIpOq => true,
-        null => false,
-      };
 
   @override
   void dispose() {
     _cancelled = true;
-    _fixedIpCtrl.dispose();
-    _domainCtrl.dispose();
-    _idCtrl.dispose();
     _localIpCtrl.dispose();
     _newAdminPasswordCtrl.dispose();
     _confirmAdminPasswordCtrl.dispose();
@@ -1099,111 +2124,37 @@ class _AssociateCameraDialogState
     Navigator.of(context).pop();
   }
 
-  Future<void> _scanQrCodeInStep1() async {
-    final scannedId = await Navigator.of(context).push<String>(
-      MaterialPageRoute(builder: (_) => const QrScannerScreen()),
+  void _completeAssociation(String password) {
+    if (!mounted || _cancelled) return;
+    Navigator.of(context).pop(
+      CameraAssociationResult(
+        adminPassword: password,
+        localCameraIp: _validatedLocalCameraIp,
+      ),
     );
-    if (scannedId == null || !mounted || _cancelled) return;
-    final normalized = IpResolverClient.normalizeServerId(scannedId);
-    setState(() {
-      _idCtrl.text = normalized;
-      _idCtrl.selection = TextSelection.collapsed(offset: normalized.length);
-    });
-  }
-
-  void _validateStep1Id() {
-    if (!_canValidateStep1) return;
-    setState(() {
-      _validatedId = IpResolverClient.normalizeServerId(_idCtrl.text);
-      _step = _AssociationStep.checkCameraConnection;
-      _step2Busy = false;
-      _step2Error = null;
-      _localIpValidationError = null;
-    });
-  }
-
-  Future<void> _prefetchPublicIp() async {
-    if (_publicIpLookupStarted) return;
-    _publicIpLookupStarted = true;
-    if (mounted) setState(() => _publicIpLoading = true);
-    try {
-      final ip = await ref.read(ipResolverProvider).fetchPublicIpv4();
-      if (!mounted || _cancelled) return;
-      setState(() {
-        _detectedPublicIp = ip;
-        _publicIpLoading = false;
-        if (_fixedIpCtrl.text.trim().isEmpty) {
-          _fixedIpCtrl.text = ip;
-          _fixedIpCtrl.selection = TextSelection.collapsed(offset: ip.length);
-        }
-      });
-    } catch (_) {
-      if (mounted && !_cancelled) {
-        setState(() => _publicIpLoading = false);
-      }
-    }
-  }
-
-  void _enterStep4ConnectionMode() {
-    _step = _AssociationStep.connectionMode;
-    unawaited(_prefetchPublicIp());
-  }
-
-  Future<bool?> _syncSecondaryAutoUpdateIfNeeded(
-    String localUrl,
-    String adminPassword,
-  ) async {
-    final targetAutoUpdate = widget.primaryAutoUpdate;
-    if (!widget.isSecondary || targetAutoUpdate == null) return null;
-    try {
-      await ref.read(localCameraSetAutoUpdateProvider)(
-        localUrl,
-        targetAutoUpdate,
-        adminPassword: adminPassword,
-      );
-      return targetAutoUpdate;
-    } catch (_) {
-      // Sera resynchronisé automatiquement dès que la caméra répondra
-      return null;
-    }
   }
 
   Future<void> _checkCameraConnection() async {
-    if (_step2Busy) return;
+    if (_connectBusy) return;
 
     final rawManualIp = _localIpCtrl.text.trim();
     String targetUrl;
     if (rawManualIp.isEmpty) {
-      if (widget.isSecondary) {
-        setState(() {
-          _localIpValidationError =
-              'Veuillez saisir l\'IP locale de la caméra (ex. 192.168.1.50).';
-        });
-        return;
-      }
       targetUrl = _defaultLocalUrl;
     } else {
       targetUrl = OpenQiaraClient.normalizeLocalCameraUrl(rawManualIp);
       final uri = Uri.tryParse(targetUrl);
       if (uri == null || uri.host.isEmpty) {
         setState(() {
-          _localIpValidationError =
-              'Adresse IP invalide (ex. 192.168.1.50).';
-        });
-        return;
-      }
-      final duplicateManualIpError = _duplicateLocalIpErrorFor(rawManualIp);
-      if (duplicateManualIpError != null) {
-        setState(() {
-          _localIpValidationError = duplicateManualIpError;
+          _localIpValidationError = 'Adresse IP invalide (ex. 192.168.1.50).';
         });
         return;
       }
     }
 
     setState(() {
-      _step2Busy = true;
-      _step2Error = null;
+      _connectBusy = true;
+      _connectError = null;
       _localIpValidationError = null;
     });
 
@@ -1216,113 +2167,59 @@ class _AssociateCameraDialogState
         adminPassword: knownPassword,
       );
       if (!mounted || _cancelled) return;
-      final resolvedLocalIp = IpResolverClient.extractCleanHost(result.cameraIp);
-      final duplicateResolvedIpError =
-          _duplicateLocalIpErrorFor(resolvedLocalIp);
-      if (duplicateResolvedIpError != null) {
-        setState(() {
-          _step2Busy = false;
-          _step2Error = duplicateResolvedIpError;
-        });
-        return;
-      }
-      if (!widget.isSecondary && resolvedLocalIp.isNotEmpty) {
+      final resolvedLocalIp =
+          IpResolverClient.extractCleanHost(result.cameraIp);
+      final effectiveIp = resolvedLocalIp.isNotEmpty
+          ? resolvedLocalIp
+          : IpResolverClient.extractCleanHost(targetUrl);
+      if (effectiveIp.isNotEmpty) {
         await ref
             .read(settingsProvider.notifier)
-            .saveLocalCameraIp(resolvedLocalIp);
+            .saveLocalCameraIp(effectiveIp);
       }
       if (!mounted || _cancelled) return;
 
-      final localUrl = resolvedLocalIp.isNotEmpty
-          ? IpResolverClient.buildLocalCameraBaseUrl(resolvedLocalIp)
+      final localUrl = effectiveIp.isNotEmpty
+          ? IpResolverClient.buildLocalCameraBaseUrl(effectiveIp)
           : targetUrl;
 
-      // Caméra secondaire sans mot de passe : configure automatiquement
-      // le mot de passe de la caméra principale sans rien demander à l'utilisateur.
-      if (widget.isSecondary &&
-          result.authState == CameraAuthProbeState.noPasswordRequired) {
-        if (knownPassword.isNotEmpty) {
-          await ref.read(localCameraSetAdminPasswordProvider)(
-            localUrl,
-            knownPassword,
-            currentPassword: '',
-          );
-          if (!mounted || _cancelled) return;
-        }
-        final syncedAutoUpdate =
-            await _syncSecondaryAutoUpdateIfNeeded(localUrl, knownPassword);
-        if (!mounted || _cancelled) return;
-        setState(() {
-          _step2Busy = false;
-          _validatedLocalCameraIp = resolvedLocalIp;
-          _validatedLocalCameraUrl = localUrl;
-          _validatedAdminPassword = knownPassword;
-          _syncedAutoUpdate = syncedAutoUpdate;
-          _step3Busy = false;
-          _step3Error = null;
-          _step4InfoMessage = null;
-          _enterStep4ConnectionMode();
-        });
-        return;
-      }
+      _validatedLocalCameraIp = effectiveIp;
+      _validatedLocalCameraUrl = localUrl;
 
-      if (widget.isSecondary &&
-          result.authState == CameraAuthProbeState.authenticated) {
-        final syncedAutoUpdate =
-            await _syncSecondaryAutoUpdateIfNeeded(localUrl, knownPassword);
-        if (!mounted || _cancelled) return;
-        setState(() {
-          _step2Busy = false;
-          _validatedLocalCameraIp = resolvedLocalIp;
-          _validatedLocalCameraUrl = localUrl;
-          _validatedAdminPassword = knownPassword;
-          _syncedAutoUpdate = syncedAutoUpdate;
-          _step3Busy = false;
-          _step3Error = null;
-          _step4InfoMessage = null;
-          _enterStep4ConnectionMode();
-        });
-        return;
-      }
-
-      setState(() {
-        _step2Busy = false;
-        _validatedLocalCameraIp = resolvedLocalIp;
-        _validatedLocalCameraUrl = localUrl;
-        _step3Busy = false;
-        _step4InfoMessage = null;
-
-        switch (result.authState) {
-          case CameraAuthProbeState.authenticated:
-            _validatedAdminPassword = knownPassword;
-            _step3Error = null;
-            _enterStep4ConnectionMode();
-            break;
-          case CameraAuthProbeState.noPasswordRequired:
-            _step3CreatePasswordMode = true;
+      switch (result.authState) {
+        case CameraAuthProbeState.authenticated:
+          setState(() => _connectBusy = false);
+          _completeAssociation(knownPassword);
+          return;
+        case CameraAuthProbeState.noPasswordRequired:
+          setState(() {
+            _connectBusy = false;
+            _createPasswordMode = true;
             _newAdminPasswordCtrl.clear();
             _confirmAdminPasswordCtrl.clear();
-            _step3Error = null;
-            _step = _AssociationStep.adminPassword;
-            break;
-          case CameraAuthProbeState.passwordRequired:
-            _step3CreatePasswordMode = false;
+            _passwordError = null;
+            _step = _PrimaryAssociationStep.adminPassword;
+          });
+          return;
+        case CameraAuthProbeState.passwordRequired:
+          setState(() {
+            _connectBusy = false;
+            _createPasswordMode = false;
             _existingAdminPasswordCtrl.clear();
-            _step3Error = !widget.isSecondary && knownPassword.isNotEmpty
+            _passwordError = knownPassword.isNotEmpty
                 ? 'Le mot de passe enregistré a été refusé par la caméra.'
                 : null;
-            _step = _AssociationStep.adminPassword;
-            break;
-        }
-      });
+            _step = _PrimaryAssociationStep.adminPassword;
+          });
+          return;
+      }
     } catch (e) {
       if (!mounted || _cancelled) return;
-      final details = e is DioException
-          ? OpenQiaraClient.formatDioError(e)
-          : e.toString();
+      final details =
+          e is DioException ? OpenQiaraClient.formatDioError(e) : e.toString();
       setState(() {
-        _step2Busy = false;
-        _step2Error = !widget.isSecondary && targetUrl == _defaultLocalUrl
+        _connectBusy = false;
+        _connectError = targetUrl == _defaultLocalUrl
             ? 'L\'application n\'a pas pu trouver la caméra sur le réseau. '
                 'Saisir l\'IP locale de la caméra'
             : 'Impossible de joindre $targetUrl/api/v1/status ($details). '
@@ -1331,16 +2228,16 @@ class _AssociateCameraDialogState
     }
   }
 
-  Future<void> _validateStep3AdminPassword() async {
-    if (_step3Busy) return;
-    if (!(_step3FormKey.currentState?.validate() ?? false)) return;
+  Future<void> _validateAdminPassword() async {
+    if (_passwordBusy) return;
+    if (!(_passwordFormKey.currentState?.validate() ?? false)) return;
 
     setState(() {
-      _step3Busy = true;
-      _step3Error = null;
+      _passwordBusy = true;
+      _passwordError = null;
     });
 
-    if (_step3CreatePasswordMode) {
+    if (_createPasswordMode) {
       final newPassword = _newAdminPasswordCtrl.text;
       try {
         await ref.read(localCameraSetAdminPasswordProvider)(
@@ -1349,20 +2246,16 @@ class _AssociateCameraDialogState
           currentPassword: '',
         );
         if (!mounted || _cancelled) return;
-        setState(() {
-          _step3Busy = false;
-          _validatedAdminPassword = newPassword;
-          _step4InfoMessage = null;
-          _enterStep4ConnectionMode();
-        });
+        setState(() => _passwordBusy = false);
+        _completeAssociation(newPassword);
       } catch (e) {
         if (!mounted || _cancelled) return;
         final details = e is DioException
             ? OpenQiaraClient.formatDioError(e)
             : e.toString();
         setState(() {
-          _step3Busy = false;
-          _step3Error =
+          _passwordBusy = false;
+          _passwordError =
               'Impossible de configurer le mot de passe admin ($details).';
         });
       }
@@ -1379,188 +2272,118 @@ class _AssociateCameraDialogState
 
       if (result.authState == CameraAuthProbeState.passwordRequired) {
         setState(() {
-          _step3Busy = false;
-          _step3Error =
+          _passwordBusy = false;
+          _passwordError =
               'Mot de passe admin refusé par la caméra. Veuillez réessayer.';
         });
         return;
       }
 
-      // Caméra secondaire avec un mot de passe différent de la caméra principale :
-      // remplace le mot de passe par celui de la caméra principale.
-      if (widget.isSecondary &&
-          widget.adminPassword.isNotEmpty &&
-          candidatePassword != widget.adminPassword) {
-        await ref.read(localCameraSetAdminPasswordProvider)(
-          _validatedLocalCameraUrl,
-          widget.adminPassword,
-          currentPassword: candidatePassword,
-        );
-        if (!mounted || _cancelled) return;
-        final syncedAutoUpdate = await _syncSecondaryAutoUpdateIfNeeded(
-          _validatedLocalCameraUrl,
-          widget.adminPassword,
-        );
-        if (!mounted || _cancelled) return;
-        setState(() {
-          _step3Busy = false;
-          _validatedAdminPassword = widget.adminPassword;
-          _syncedAutoUpdate = syncedAutoUpdate;
-          _step4InfoMessage =
-              'Le mot de passe de la caméra secondaire a été mis à jour';
-          _enterStep4ConnectionMode();
-        });
-        return;
-      }
-
-      final syncedAutoUpdate = widget.isSecondary
-          ? await _syncSecondaryAutoUpdateIfNeeded(
-              _validatedLocalCameraUrl,
-              candidatePassword,
-            )
-          : null;
-      if (!mounted || _cancelled) return;
-      setState(() {
-        _step3Busy = false;
-        _validatedAdminPassword = candidatePassword;
-        _syncedAutoUpdate = syncedAutoUpdate;
-        _step4InfoMessage = null;
-        _enterStep4ConnectionMode();
-      });
+      setState(() => _passwordBusy = false);
+      _completeAssociation(candidatePassword);
     } catch (e) {
       if (!mounted || _cancelled) return;
-      final details = e is DioException
-          ? OpenQiaraClient.formatDioError(e)
-          : e.toString();
+      final details =
+          e is DioException ? OpenQiaraClient.formatDioError(e) : e.toString();
       setState(() {
-        _step3Busy = false;
-        _step3Error = 'Erreur lors de la vérification du mot de passe ($details).';
+        _passwordBusy = false;
+        _passwordError =
+            'Erreur lors de la vérification du mot de passe ($details).';
       });
     }
   }
 
-  void _validateStep4Mode() {
-    if (!_isStep4ModeValid) return;
-    if (_selectedMode == CameraConnectionMode.localOnly) {
-      setState(() {
-        _step = _AssociationStep.declareId;
-      });
-      unawaited(_runStep6Declaration());
-      return;
-    }
-    setState(() {
-      _step = _AssociationStep.natPortForwarding;
-    });
+  Widget _buildLocalConnectionStep(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final hintColor = scheme.onSurfaceVariant.withValues(alpha: 0.45);
+    const introText =
+        'Vérifiez que vous êtes bien connecté au même réseau Wi-Fi que la caméra OpenQiara.\n'
+        'Si l\'adresse IP locale de la caméra (192.xxx.xxx.xxx) n\'est pas renseignée, '
+        'l\'application essaiera de la rechercher automatiquement';
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(Icons.wifi, color: scheme.primary, size: 22),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                introText,
+                style: theme.textTheme.bodyMedium,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        TextFormField(
+          controller: _localIpCtrl,
+          enabled: !_connectBusy,
+          keyboardType: TextInputType.url,
+          textInputAction: TextInputAction.done,
+          decoration: InputDecoration(
+            labelText: 'IP locale de la caméra (optionnel)',
+            floatingLabelBehavior: FloatingLabelBehavior.always,
+            prefixText: 'http://',
+            hintText: '192.168.1.50',
+            hintStyle: TextStyle(color: hintColor),
+            helperText: 'Exemple : 192.168.1.50',
+            errorText: _localIpValidationError,
+            errorMaxLines: 4,
+            border: const OutlineInputBorder(),
+          ),
+          onChanged: (_) {
+            if (_localIpValidationError != null) {
+              setState(() => _localIpValidationError = null);
+            }
+          },
+          onFieldSubmitted: (_) => _checkCameraConnection(),
+        ),
+        if (_connectError != null) ...[
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: scheme.errorContainer.withValues(alpha: 0.5),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(
+              _connectError!,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onErrorContainer,
+              ),
+            ),
+          ),
+        ],
+        const SizedBox(height: 14),
+        FilledButton.icon(
+          onPressed: _connectBusy ? null : _checkCameraConnection,
+          icon: _connectBusy
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.wifi_find, size: 18),
+          label: Text(
+            _connectBusy ? 'Vérification en cours...' : 'Connexion Caméra',
+          ),
+        ),
+      ],
+    );
   }
 
-  void _validateStep5Nat() {
-    setState(() {
-      _step = _AssociationStep.declareId;
-    });
-    unawaited(_runStep6Declaration());
-  }
-
-  Future<void> _runStep6Declaration() async {
-    if (_selectedMode == CameraConnectionMode.localOnly) {
-      setState(() {
-        _finalMode = CameraConnectionMode.localOnly;
-        _finalDirectBaseUrl = IpResolverClient.buildLocalCameraBaseUrl(
-          _validatedLocalCameraIp,
-        );
-        _finalExternalPort = null;
-        _step4Busy = false;
-        _step4Success = true;
-        _step4Error = null;
-      });
-      return;
-    }
-
-    if (_selectedMode == CameraConnectionMode.fixedPublicIp) {
-      setState(() {
-        _finalMode = CameraConnectionMode.fixedPublicIp;
-        _finalDirectBaseUrl = IpResolverClient.buildExternalCameraBaseUrl(
-          _fixedIpCtrl.text,
-          port: widget.externalPort,
-        );
-        _finalExternalPort = widget.externalPort;
-        _step4Busy = false;
-        _step4Success = true;
-        _step4Error = null;
-      });
-      return;
-    }
-
-    if (_selectedMode == CameraConnectionMode.domainName) {
-      setState(() {
-        _finalMode = CameraConnectionMode.domainName;
-        _finalDirectBaseUrl = IpResolverClient.buildExternalCameraBaseUrl(
-          _domainCtrl.text,
-          port: widget.externalPort,
-        );
-        _finalExternalPort = widget.externalPort;
-        _step4Busy = false;
-        _step4Success = true;
-        _step4Error = null;
-      });
-      return;
-    }
-
-    // Mode IP publique dynamique : détection autonome de l'IPv4 publique (sans API ID-IP-OQ)
-    setState(() {
-      _finalMode = CameraConnectionMode.dynamicIdIpOq;
-      _finalDirectBaseUrl = '';
-      _finalExternalPort = widget.externalPort;
-      _step4Busy = true;
-      _step4Success = false;
-      _step4Error = null;
-    });
-
-    try {
-      final publicIp = (_detectedPublicIp != null &&
-              IpResolverClient.isValidIpv4Address(_detectedPublicIp!))
-          ? _detectedPublicIp!
-          : await ref.read(ipResolverProvider).fetchPublicIpv4();
-      if (!mounted || _cancelled) return;
-      setState(() {
-        _finalDirectBaseUrl = IpResolverClient.buildExternalCameraBaseUrl(
-          publicIp,
-          port: widget.externalPort,
-        );
-        _step4Busy = false;
-        _step4Success = true;
-      });
-    } catch (e) {
-      if (!mounted || _cancelled) return;
-      setState(() {
-        _step4Busy = false;
-        _step4Success = false;
-        _step4Error = IpResolverClient.formatError(e);
-      });
-    }
-  }
-
-  String get _stepSubtitle => switch (_step) {
-        _AssociationStep.enterId =>
-          'Étape 1/6 — Identifiant de la caméra',
-        _AssociationStep.checkCameraConnection =>
-          'Étape 2/6 — Connexion à la caméra',
-        _AssociationStep.adminPassword =>
-          'Étape 3/6 — Mot de passe admin',
-        _AssociationStep.connectionMode =>
-          'Étape 4/6 — Mode de connexion',
-        _AssociationStep.natPortForwarding =>
-          'Étape 5/6 — Redirection de port (NAT)',
-        _AssociationStep.declareId =>
-          'Étape 6/6 — Déclaration OpenQiara',
-      };
-
-  Widget _buildStep3AdminPassword(BuildContext context) {
+  Widget _buildAdminPasswordStep(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
 
-    if (_step3CreatePasswordMode) {
+    if (_createPasswordMode) {
       return Form(
-        key: _step3FormKey,
+        key: _passwordFormKey,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1574,7 +2397,7 @@ class _AssociateCameraDialogState
             const SizedBox(height: 12),
             TextFormField(
               controller: _newAdminPasswordCtrl,
-              enabled: !_step3Busy,
+              enabled: !_passwordBusy,
               obscureText: _obscureNewAdminPassword,
               autofocus: true,
               textInputAction: TextInputAction.next,
@@ -1603,7 +2426,7 @@ class _AssociateCameraDialogState
             const SizedBox(height: 12),
             TextFormField(
               controller: _confirmAdminPasswordCtrl,
-              enabled: !_step3Busy,
+              enabled: !_passwordBusy,
               obscureText: _obscureConfirmAdminPassword,
               textInputAction: TextInputAction.done,
               decoration: InputDecoration(
@@ -1627,9 +2450,9 @@ class _AssociateCameraDialogState
                 }
                 return null;
               },
-              onFieldSubmitted: (_) => _validateStep3AdminPassword(),
+              onFieldSubmitted: (_) => _validateAdminPassword(),
             ),
-            if (_step3Error != null) ...[
+            if (_passwordError != null) ...[
               const SizedBox(height: 12),
               Container(
                 padding: const EdgeInsets.all(10),
@@ -1638,7 +2461,7 @@ class _AssociateCameraDialogState
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(
-                  _step3Error!,
+                  _passwordError!,
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: scheme.onErrorContainer,
                   ),
@@ -1651,7 +2474,7 @@ class _AssociateCameraDialogState
     }
 
     return Form(
-      key: _step3FormKey,
+      key: _passwordFormKey,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1665,7 +2488,7 @@ class _AssociateCameraDialogState
           const SizedBox(height: 12),
           TextFormField(
             controller: _existingAdminPasswordCtrl,
-            enabled: !_step3Busy,
+            enabled: !_passwordBusy,
             obscureText: _obscureExistingAdminPassword,
             autofocus: true,
             textInputAction: TextInputAction.done,
@@ -1690,9 +2513,9 @@ class _AssociateCameraDialogState
               }
               return null;
             },
-            onFieldSubmitted: (_) => _validateStep3AdminPassword(),
+            onFieldSubmitted: (_) => _validateAdminPassword(),
           ),
-          if (_step3Error != null) ...[
+          if (_passwordError != null) ...[
             const SizedBox(height: 12),
             Container(
               padding: const EdgeInsets.all(10),
@@ -1701,7 +2524,7 @@ class _AssociateCameraDialogState
                 borderRadius: BorderRadius.circular(8),
               ),
               child: Text(
-                _step3Error!,
+                _passwordError!,
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: scheme.onErrorContainer,
                 ),
@@ -1711,539 +2534,6 @@ class _AssociateCameraDialogState
         ],
       ),
     );
-  }
-
-  Widget _buildStep4Mode(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final hintColor = scheme.onSurfaceVariant.withValues(alpha: 0.45);
-    final fixedIpTrimmed = _fixedIpCtrl.text.trim();
-    final domainTrimmed = _domainCtrl.text.trim();
-
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (_step4InfoMessage != null) ...[
-          Container(
-            padding: const EdgeInsets.all(10),
-            margin: const EdgeInsets.only(bottom: 12),
-            decoration: BoxDecoration(
-              color: Colors.green.withValues(alpha: 0.14),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(
-                color: Colors.green.withValues(alpha: 0.4),
-              ),
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(
-                  Icons.check_circle_outline,
-                  color: Colors.green.shade500,
-                  size: 18,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    _step4InfoMessage!,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-        Text(
-          'Gestion de l\'URL de la caméra. Choisir une des options :',
-          style: theme.textTheme.titleSmall?.copyWith(
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        const SizedBox(height: 6),
-        RadioGroup<CameraConnectionMode>(
-          groupValue: _selectedMode,
-          onChanged: (value) {
-            setState(() => _selectedMode = value);
-          },
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const RadioListTile<CameraConnectionMode>(
-                value: CameraConnectionMode.localOnly,
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                title: Text(
-                  'Réseau local uniquement (sans accès depuis Internet)',
-                ),
-              ),
-              const RadioListTile<CameraConnectionMode>(
-                value: CameraConnectionMode.fixedPublicIp,
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                title: Text('Je possède une IP publique fixe'),
-              ),
-              if (_selectedMode == CameraConnectionMode.fixedPublicIp) ...[
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: TextFormField(
-                    controller: _fixedIpCtrl,
-                    keyboardType: TextInputType.url,
-                    textInputAction: TextInputAction.done,
-                    decoration: InputDecoration(
-                      labelText: 'IP publique fixe',
-                      hintText: '203.0.113.42',
-                      hintStyle: TextStyle(color: hintColor),
-                      suffixIcon: _publicIpLoading && fixedIpTrimmed.isEmpty
-                          ? const Padding(
-                              padding: EdgeInsets.all(12),
-                              child: SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              ),
-                            )
-                          : null,
-                      errorText: fixedIpTrimmed.isNotEmpty &&
-                              !IpResolverClient.isValidIpAddress(
-                                fixedIpTrimmed,
-                              )
-                          ? 'Adresse IP invalide'
-                          : null,
-                      border: const OutlineInputBorder(),
-                    ),
-                    onChanged: (_) => setState(() {}),
-                    onFieldSubmitted: (_) => _validateStep4Mode(),
-                  ),
-                ),
-              ],
-              const RadioListTile<CameraConnectionMode>(
-                value: CameraConnectionMode.domainName,
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                title: Text('Je possède un nom de domaine'),
-              ),
-              if (_selectedMode == CameraConnectionMode.domainName) ...[
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: TextFormField(
-                    controller: _domainCtrl,
-                    keyboardType: TextInputType.url,
-                    textInputAction: TextInputAction.done,
-                    decoration: InputDecoration(
-                      labelText: 'Nom de domaine',
-                      hintText: 'maison.exemple.fr',
-                      hintStyle: TextStyle(color: hintColor),
-                      errorText: domainTrimmed.isNotEmpty &&
-                              !IpResolverClient.isValidDomainName(
-                                domainTrimmed,
-                              )
-                          ? 'Nom de domaine invalide'
-                          : null,
-                      border: const OutlineInputBorder(),
-                    ),
-                    onChanged: (_) => setState(() {}),
-                    onFieldSubmitted: (_) => _validateStep4Mode(),
-                  ),
-                ),
-              ],
-              const RadioListTile<CameraConnectionMode>(
-                value: CameraConnectionMode.dynamicIdIpOq,
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                title: Text(
-                  'Je possède une IP publique dynamique\n'
-                  'L\'application OpenQiara enregistre automatiquement l\'IP publique active tant que le téléphone est sur le Wi-Fi du domicile\n'
-                  'Ne garantit pas l\'accès au système d\'alarme lorsque le téléphone est hors domicile et que l\'IP dynamique a changé depuis le départ du domicile (expérimental).',
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildStep1Id(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final hintColor = scheme.onSurfaceVariant.withValues(alpha: 0.45);
-
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          'Entrez l\'identifiant indiqué sous le pied de la caméra.',
-          style: theme.textTheme.bodyMedium?.copyWith(
-            color: scheme.onSurfaceVariant,
-          ),
-        ),
-        const SizedBox(height: 12),
-        OutlinedButton.icon(
-          onPressed: _scanQrCodeInStep1,
-          icon: const Icon(Icons.qr_code_scanner, size: 18),
-          label: const Text('Scanner le QR code'),
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            const Expanded(child: Divider()),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              child: Text(
-                'ou saisie manuelle',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-            ),
-            const Expanded(child: Divider()),
-          ],
-        ),
-        const SizedBox(height: 12),
-        TextFormField(
-          controller: _idCtrl,
-          maxLines: 2,
-          textInputAction: TextInputAction.done,
-          textCapitalization: TextCapitalization.none,
-          inputFormatters: [ServerIdTextInputFormatter()],
-          style: const TextStyle(fontFamily: 'monospace'),
-          decoration: InputDecoration(
-            labelText: 'ID de la caméra OpenQiara',
-            hintText: '0123-4567-89ab-cdef-0123-4567-89ab-cdef',
-            hintStyle: TextStyle(
-              fontFamily: 'monospace',
-              color: hintColor,
-            ),
-            helperText: '32 caractères hexadécimaux (8 blocs de 4)',
-            errorText: _duplicateIdError,
-            errorMaxLines: 4,
-            border: const OutlineInputBorder(),
-          ),
-          onChanged: (_) => setState(() {}),
-          onFieldSubmitted: (_) => _validateStep1Id(),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildStep2Connection(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final hintColor = scheme.onSurfaceVariant.withValues(alpha: 0.45);
-    final introText = widget.isSecondary
-        ? 'Vérifiez que vous êtes bien connecté au même réseau Wi-Fi que la caméra OpenQiara'
-        : 'Vérifiez que vous êtes bien connecté au même réseau Wi-Fi que la caméra OpenQiara.\n'
-            'Si l\'adresse IP locale de la caméra (192.xxx.xxx.xxx) n\'est pas renseignée, '
-            'l\'application essaiera de la rechercher automatiquement';
-
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(Icons.wifi, color: scheme.primary, size: 22),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                introText,
-                style: theme.textTheme.bodyMedium,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        TextFormField(
-          controller: _localIpCtrl,
-          enabled: !_step2Busy,
-          keyboardType: TextInputType.url,
-          textInputAction: TextInputAction.done,
-          decoration: InputDecoration(
-            labelText: widget.isSecondary
-                ? 'IP locale de la caméra'
-                : 'IP locale de la caméra (optionnel)',
-            floatingLabelBehavior: FloatingLabelBehavior.always,
-            prefixText: 'http://',
-            hintText: '192.168.1.50',
-            hintStyle: TextStyle(color: hintColor),
-            helperText: 'Exemple : 192.168.1.50',
-            errorText: _localIpValidationError,
-            errorMaxLines: 4,
-            border: const OutlineInputBorder(),
-          ),
-          onChanged: (_) {
-            if (_localIpValidationError != null) {
-              setState(() => _localIpValidationError = null);
-            }
-          },
-          onFieldSubmitted: (_) => _checkCameraConnection(),
-        ),
-        if (_step2Error != null) ...[
-          const SizedBox(height: 12),
-          Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: scheme.errorContainer.withValues(alpha: 0.5),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Text(
-              _step2Error!,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: scheme.onErrorContainer,
-              ),
-            ),
-          ),
-        ],
-        const SizedBox(height: 14),
-        FilledButton.icon(
-          onPressed: _step2Busy ? null : _checkCameraConnection,
-          icon: _step2Busy
-              ? const SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.wifi_find, size: 18),
-          label: Text(
-            _step2Busy ? 'Vérification en cours...' : 'Connexion Caméra',
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildStep4Nat(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final natInstructions =
-        'Veuillez paramétrer la redirection de port (NAT, port forwarding) suivante dans votre routeur ou votre box opérateur :\n'
-        '- Nom : openqiara\n'
-        '- Port externe : ${widget.externalPort}\n'
-        '- Port interne : 80\n'
-        '- Équipement : $_validatedLocalCameraIp\n'
-        '- Protocole : TCP';
-
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(Icons.router_outlined, color: scheme.primary, size: 22),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                'Configuration de votre box ou routeur',
-                style: theme.textTheme.titleSmall?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: scheme.surfaceContainerHighest.withValues(alpha: 0.5),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: SelectableText(
-            natInstructions,
-            style: theme.textTheme.bodyMedium?.copyWith(height: 1.45),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildStep5Declaration(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-
-    if (_step4Busy) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 16),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            CircularProgressIndicator(),
-            SizedBox(height: 14),
-            Text(
-              'Détection de l\'adresse IP publique...',
-              textAlign: TextAlign.center,
-            ),
-          ],
-        ),
-      );
-    }
-
-    if (_step4Success) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.check_circle_outline,
-              color: Colors.green.shade500,
-              size: 44,
-            ),
-            const SizedBox(height: 12),
-            Text(
-              'Association à la caméra OpenQiara terminée',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.titleSmall?.copyWith(
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            if (_finalDirectBaseUrl.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Text(
-                'URL configurée : $_finalDirectBaseUrl',
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  fontFamily: 'monospace',
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-            ],
-          ],
-        ),
-      );
-    }
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            Icons.error_outline,
-            color: scheme.error,
-            size: 44,
-          ),
-          const SizedBox(height: 12),
-          Text(
-            _step4Error ?? 'Échec de la déclaration de la caméra.',
-            textAlign: TextAlign.center,
-            style: theme.textTheme.bodyMedium?.copyWith(color: scheme.error),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            'Le parcours d\'association a été annulé.',
-            textAlign: TextAlign.center,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: scheme.onSurfaceVariant,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  List<Widget> _buildActions() {
-    switch (_step) {
-      case _AssociationStep.enterId:
-        return [
-          TextButton(
-            onPressed: _cancelFlow,
-            child: const Text('Annuler'),
-          ),
-          FilledButton(
-            onPressed: _canValidateStep1 ? _validateStep1Id : null,
-            child: const Text('Valider'),
-          ),
-        ];
-      case _AssociationStep.checkCameraConnection:
-        return [
-          TextButton(
-            onPressed: _cancelFlow,
-            child: const Text('Annuler'),
-          ),
-        ];
-      case _AssociationStep.adminPassword:
-        return [
-          TextButton(
-            onPressed: _cancelFlow,
-            child: const Text('Annuler'),
-          ),
-          FilledButton(
-            onPressed: _step3Busy ? null : _validateStep3AdminPassword,
-            child: _step3Busy
-                ? const SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Text('Valider'),
-          ),
-        ];
-      case _AssociationStep.connectionMode:
-        return [
-          TextButton(
-            onPressed: _cancelFlow,
-            child: const Text('Annuler'),
-          ),
-          FilledButton(
-            onPressed: _isStep4ModeValid ? _validateStep4Mode : null,
-            child: const Text('Valider'),
-          ),
-        ];
-      case _AssociationStep.natPortForwarding:
-        return [
-          TextButton(
-            onPressed: _cancelFlow,
-            child: const Text('Annuler'),
-          ),
-          FilledButton(
-            onPressed: _validateStep5Nat,
-            child: const Text('Valider'),
-          ),
-        ];
-      case _AssociationStep.declareId:
-        if (_step4Busy) {
-          return [
-            TextButton(
-              onPressed: _cancelFlow,
-              child: const Text('Annuler'),
-            ),
-          ];
-        }
-        if (_step4Success) {
-          return [
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(
-                CameraAssociationResult(
-                  serverId: _validatedId,
-                  adminPassword: _validatedAdminPassword,
-                  connectionMode: _finalMode,
-                  directBaseUrl: _finalDirectBaseUrl,
-                  localCameraIp: _validatedLocalCameraIp,
-                  externalPort: _finalExternalPort,
-                  autoUpdate: _syncedAutoUpdate,
-                ),
-              ),
-              child: const Text('Terminer'),
-            ),
-          ];
-        }
-        return [
-          TextButton(
-            onPressed: _cancelFlow,
-            child: const Text('Fermer'),
-          ),
-        ];
-    }
   }
 
   @override
@@ -2256,14 +2546,12 @@ class _AssociateCameraDialogState
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(
-            widget.isSecondary
-                ? 'Associer une caméra secondaire'
-                : 'Associer la caméra OpenQiara',
-          ),
+          const Text('Associer la caméra principale'),
           const SizedBox(height: 4),
           Text(
-            _stepSubtitle,
+            _step == _PrimaryAssociationStep.localConnection
+                ? 'Connexion locale'
+                : 'Mot de passe admin',
             style: theme.textTheme.bodySmall?.copyWith(
               color: scheme.onSurfaceVariant,
             ),
@@ -2272,16 +2560,36 @@ class _AssociateCameraDialogState
       ),
       content: SingleChildScrollView(
         child: switch (_step) {
-          _AssociationStep.enterId => _buildStep1Id(context),
-          _AssociationStep.checkCameraConnection =>
-            _buildStep2Connection(context),
-          _AssociationStep.adminPassword => _buildStep3AdminPassword(context),
-          _AssociationStep.connectionMode => _buildStep4Mode(context),
-          _AssociationStep.natPortForwarding => _buildStep4Nat(context),
-          _AssociationStep.declareId => _buildStep5Declaration(context),
+          _PrimaryAssociationStep.localConnection =>
+            _buildLocalConnectionStep(context),
+          _PrimaryAssociationStep.adminPassword =>
+            _buildAdminPasswordStep(context),
         },
       ),
-      actions: _buildActions(),
+      actions: switch (_step) {
+        _PrimaryAssociationStep.localConnection => [
+            TextButton(
+              onPressed: _cancelFlow,
+              child: const Text('Annuler'),
+            ),
+          ],
+        _PrimaryAssociationStep.adminPassword => [
+            TextButton(
+              onPressed: _cancelFlow,
+              child: const Text('Annuler'),
+            ),
+            FilledButton(
+              onPressed: _passwordBusy ? null : _validateAdminPassword,
+              child: _passwordBusy
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text('Valider'),
+            ),
+          ],
+      },
     );
   }
 }
@@ -2393,93 +2701,6 @@ class SettingsScreen extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(title: const Text('Paramètres OpenQiara')),
       body: SettingsForm(onSaved: () => Navigator.of(context).pop()),
-    );
-  }
-}
-
-/// Formateur automatique pour les IDs 32 caractères hexadécimaux (8 blocs de 4).
-/// Insère `-` entre chaque groupe de 4 caractères et supprime automatiquement `-`
-/// lors d'un effacement (Backspace ou Delete/Suppr).
-class ServerIdTextInputFormatter extends TextInputFormatter {
-  static const int _maxHexLength = 32;
-  static final RegExp _nonHex = RegExp(r'[^0-9a-fA-F]');
-
-  static String _onlyHexLower(String input) =>
-      input.replaceAll(_nonHex, '').toLowerCase();
-
-  static String _formatHex(String hex) {
-    final limited =
-        hex.length > _maxHexLength ? hex.substring(0, _maxHexLength) : hex;
-    final buffer = StringBuffer();
-    for (var i = 0; i < limited.length; i++) {
-      if (i > 0 && i % 4 == 0) buffer.write('-');
-      buffer.write(limited[i]);
-    }
-    return buffer.toString();
-  }
-
-  static int _hexCountBefore(String text, int offset) {
-    final clamped = offset.clamp(0, text.length);
-    return _onlyHexLower(text.substring(0, clamped)).length;
-  }
-
-  static int _formattedOffsetForHexIndex(int hexIndex, int formattedLength) {
-    if (hexIndex <= 0) return 0;
-    final offset = hexIndex + ((hexIndex - 1) ~/ 4);
-    return offset.clamp(0, formattedLength);
-  }
-
-  @override
-  TextEditingValue formatEditUpdate(
-    TextEditingValue oldValue,
-    TextEditingValue newValue,
-  ) {
-    final oldHex = _onlyHexLower(oldValue.text);
-    var newHex = _onlyHexLower(newValue.text);
-    var hexCursor = _hexCountBefore(newValue.text, newValue.selection.end);
-
-    // Gestion Backspace / Delete directement sur un tiret '-' :
-    // supprime le caractère hexadécimal adjacent pour ne pas bloquer le curseur.
-    if (newHex == oldHex &&
-        newValue.text.length == oldValue.text.length - 1 &&
-        oldValue.selection.isCollapsed &&
-        newValue.selection.isCollapsed) {
-      final oldOffset = oldValue.selection.end;
-      final newOffset = newValue.selection.end;
-      if (newOffset == oldOffset - 1 &&
-          newOffset >= 0 &&
-          newOffset < oldValue.text.length &&
-          oldValue.text[newOffset] == '-') {
-        // Backspace sur un '-' -> supprime le caractère hex juste avant
-        if (hexCursor > 0 && hexCursor <= newHex.length) {
-          newHex =
-              newHex.substring(0, hexCursor - 1) + newHex.substring(hexCursor);
-          hexCursor--;
-        }
-      } else if (newOffset == oldOffset &&
-          oldOffset >= 0 &&
-          oldOffset < oldValue.text.length &&
-          oldValue.text[oldOffset] == '-') {
-        // Delete (Suppr) devant un '-' -> supprime le caractère hex juste après
-        if (hexCursor >= 0 && hexCursor < newHex.length) {
-          newHex =
-              newHex.substring(0, hexCursor) + newHex.substring(hexCursor + 1);
-        }
-      }
-    }
-
-    if (newHex.length > _maxHexLength) {
-      newHex = newHex.substring(0, _maxHexLength);
-    }
-    hexCursor = hexCursor.clamp(0, newHex.length);
-
-    final formatted = _formatHex(newHex);
-    final cursorOffset =
-        _formattedOffsetForHexIndex(hexCursor, formatted.length);
-
-    return TextEditingValue(
-      text: formatted,
-      selection: TextSelection.collapsed(offset: cursorOffset),
     );
   }
 }

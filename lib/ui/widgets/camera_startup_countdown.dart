@@ -5,12 +5,12 @@ import 'package:material_ui/material_ui.dart';
 /// Animation pure-code Material 3 de type compte à rebours cinéma/TV
 /// affichée dans le cadre 16:9 de la caméra pendant l'ouverture du flux HLS.
 class CameraStartupCountdown extends StatefulWidget {
-  /// Durée du compte à rebours principal (en secondes, ex. 12 → 1).
+  /// Durée du compte à rebours principal (en secondes, ex. 6 → 1 ou 3 → 1).
   final int countdownSeconds;
 
   const CameraStartupCountdown({
     super.key,
-    this.countdownSeconds = 12,
+    this.countdownSeconds = 6,
   }) : assert(countdownSeconds > 0);
 
   @override

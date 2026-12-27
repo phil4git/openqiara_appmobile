@@ -33,13 +33,17 @@ class ServerStatus {
   final bool mqttConnected;
   final int sensorCount;
   final String version;
+  final String? role;
 
   const ServerStatus({
     required this.uptime,
     required this.mqttConnected,
     required this.sensorCount,
     required this.version,
+    this.role,
   });
+
+  bool get isSatellite => role == 'satellite';
 
   factory ServerStatus.fromJson(Map<String, dynamic> json) {
     return ServerStatus(
@@ -47,6 +51,7 @@ class ServerStatus {
       mqttConnected: json['mqtt_connected'] == true,
       sensorCount: (json['sensor_count'] as num?)?.toInt() ?? 0,
       version: json['version']?.toString() ?? '?',
+      role: json['role']?.toString(),
     );
   }
 }
@@ -92,6 +97,11 @@ class Sensor {
   final bool? motion;
   final String? kpdState;
   final String? sirenState;
+  final bool? shutterOpen;
+  final bool? human;
+  final bool? pet;
+  final String? host;
+  final String? version;
   final int? temperature;
   final int? lastSeen;
   final Map<String, dynamic> raw;
@@ -109,32 +119,89 @@ class Sensor {
     this.motion,
     this.kpdState,
     this.sirenState,
+    this.shutterOpen,
+    this.human,
+    this.pet,
+    this.host,
+    this.version,
     this.temperature,
     this.lastSeen,
     required this.raw,
   });
 
   factory Sensor.fromJson(Map<String, dynamic> json) {
+    final type = json['type']?.toString() ?? '';
+    final defaultLabel = type.toUpperCase() == 'CAM'
+        ? 'Caméra ${json['id'] ?? '?'}'
+        : 'Capteur ${json['id'] ?? '?'}';
     return Sensor(
       id: json['id'],
-      type: json['type']?.toString() ?? '',
+      type: type,
       label: (json['label']?.toString().isNotEmpty == true)
           ? json['label'].toString()
-          : 'Capteur ${json['id'] ?? '?'}',
+          : defaultLabel,
       nightAllowed: json['night_allowed'] == true,
       instant: json['instant'] == true,
       battery: (json['battery'] as num?)?.toInt(),
-      batteryLow: json['battery_low'] is bool ? json['battery_low'] as bool : null,
+      batteryLow:
+          json['battery_low'] is bool ? json['battery_low'] as bool : null,
       reachable: json['reachable'] is bool ? json['reachable'] as bool : null,
       open: json['open'] is bool ? json['open'] as bool : null,
       motion: json['motion'] is bool ? json['motion'] as bool : null,
       kpdState: json['kpd_state']?.toString(),
       sirenState: json['siren_state']?.toString(),
+      shutterOpen:
+          json['shutter_open'] is bool ? json['shutter_open'] as bool : null,
+      human: json['human'] is bool ? json['human'] as bool : null,
+      pet: json['pet'] is bool ? json['pet'] as bool : null,
+      host: json['host']?.toString().trim().isNotEmpty == true
+          ? json['host'].toString().trim()
+          : null,
+      version: json['version']?.toString().trim().isNotEmpty == true
+          ? json['version'].toString().trim()
+          : null,
       temperature: (json['temperature'] as num?)?.toInt(),
       lastSeen: (json['last_seen'] as num?)?.toInt(),
       raw: Map<String, dynamic>.from(json),
     );
   }
+
+  /// Indique s'il s'agit d'une caméra secondaire appairée (`type == "CAM"`).
+  bool get isCamera => type.toUpperCase() == 'CAM';
+
+  /// Clé stable pour indexer un capteur dans les maps d'état local.
+  String get sensorKey => id.toString();
+
+  /// Indique si la caméra secondaire s'est déjà annoncée avec son IP/hôte local.
+  bool get hasHost => host != null && host!.trim().isNotEmpty;
+
+  /// URL HTTP locale directe de la caméra secondaire (`http://<host>`).
+  String? get localBaseUrl {
+    final h = host?.trim();
+    if (h == null || h.isEmpty) return null;
+    if (h.startsWith('http://') || h.startsWith('https://')) {
+      return h.replaceAll(RegExp(r'/+$'), '');
+    }
+    return 'http://$h';
+  }
+
+  /// État de détection lisible pour un capteur caméra secondaire (`human` / `pet`).
+  String get cameraDetectionLabel {
+    if (human == true && pet == true) return 'Personne & animal';
+    if (human == true) return 'Personne détectée';
+    if (pet == true) return 'Animal détecté';
+    if (human == false || pet == false) return 'Au repos';
+    return 'Inconnu';
+  }
+
+  /// État du cache objectif lisible pour un capteur caméra secondaire (`shutter_open`).
+  String get cameraShutterLabel {
+    if (shutterOpen == true) return 'Cache ouvert';
+    if (shutterOpen == false) return 'Cache fermé';
+    return 'Cache inconnu';
+  }
+
+  bool get isCameraAlertState => human == true || pet == true;
 
   /// Indique si le capteur a déjà rapporté un niveau de batterie exploitable.
   /// D'après l'API OpenQiara, `battery` vaut 0 tant que le capteur ne l'a pas envoyé.
@@ -161,6 +228,8 @@ class Sensor {
         return 'Sirène';
       case 'KPD':
         return 'Clavier';
+      case 'CAM':
+        return 'Caméra secondaire';
       default:
         return type.isNotEmpty ? type : 'Capteur';
     }
@@ -184,6 +253,8 @@ class Sensor {
           return AlarmStateValue.fromApi(kpdState).label;
         }
         return 'Inconnu';
+      case 'CAM':
+        return cameraDetectionLabel;
       default:
         if (open != null) return open! ? 'Ouvert' : 'Fermé';
         if (motion != null) {
@@ -205,13 +276,15 @@ class Sensor {
   bool get isAlertState =>
       open == true ||
       motion == true ||
+      human == true ||
+      pet == true ||
       sirenState == 'alert' ||
       sirenState == 'entry_delay';
 
   static String _formatSirenState(String? value) {
     switch (value) {
       case 'off':
-        return 'En ligne';
+        return 'Au repos';
       case 'test':
         return 'Test';
       case 'exit_delay':
