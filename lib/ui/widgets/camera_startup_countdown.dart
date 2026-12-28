@@ -10,7 +10,7 @@ class CameraStartupCountdown extends StatefulWidget {
 
   const CameraStartupCountdown({
     super.key,
-    this.countdownSeconds = 6,
+    this.countdownSeconds = 3,
   }) : assert(countdownSeconds > 0);
 
   @override

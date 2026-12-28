@@ -125,7 +125,7 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
   }
 
   List<Sensor> _secondaryCameras(List<Sensor> sensors) =>
-      sensors.where((s) => s.isCamera).toList();
+      sensors.where((s) => s.isSecondaryCamera).toList();
 
   AppSettings _buildDraftSettings({
     String? adminPassword,
@@ -362,7 +362,10 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     final pwd = settings.adminPassword;
 
     if (mounted) {
-      setState(() => _externalProbeRunning = true);
+      setState(() {
+        _externalReachable.clear();
+        _externalProbeRunning = true;
+      });
     }
 
     final targets = <MapEntry<String, String>>[];
@@ -404,7 +407,10 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     final used = <int>{};
 
     final keys = [
-      (AppSettings.primaryCameraPortKey, 'Caméra principale'),
+      (
+        AppSettings.primaryCameraPortKey,
+        ref.read(openQiaraProvider).primaryCameraLabel,
+      ),
       ...secondaryCameras.map((c) => (c.sensorKey, c.label)),
     ];
 
@@ -690,7 +696,7 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
 
   Future<void> _toggleAutoUpdate(bool enabled) async {
     final hasSecondaryCameras =
-        ref.read(openQiaraProvider).sensors.any((s) => s.isCamera);
+        ref.read(openQiaraProvider).sensors.any((s) => s.isSecondaryCamera);
     final successMessage = enabled
         ? (hasSecondaryCameras
             ? 'Mises à jour de la caméra principale activées. Les caméras secondaires suivront automatiquement sa version.'
@@ -764,8 +770,10 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
           .changeAdminPassword(newPassword);
       if (mounted) {
         _adminPassword = newPassword;
-        final hasSecondaryCameras =
-            ref.read(openQiaraProvider).sensors.any((s) => s.isCamera);
+        final hasSecondaryCameras = ref
+            .read(openQiaraProvider)
+            .sensors
+            .any((s) => s.isSecondaryCamera);
         final msg = hasSecondaryCameras
             ? 'Mot de passe admin mis à jour. Les caméras secondaires '
                 'se synchroniseront automatiquement dans la minute.'
@@ -903,6 +911,7 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     required ColorScheme scheme,
     required Color inputFill,
     required Color borderColor,
+    required String primaryCameraLabel,
     required List<Sensor> secondaryCameras,
     required ButtonStyle Function({
       required bool enabled,
@@ -989,7 +998,7 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           buildCameraRow(
-            name: 'Caméra principale',
+            name: primaryCameraLabel,
             ipLabel: hasPrimaryIp ? _localCameraIp : 'Non configurée',
             hasIp: hasPrimaryIp,
             reachabilityKey: AppSettings.primaryCameraPortKey,
@@ -1035,6 +1044,7 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     required Color inputFill,
     required Color borderColor,
     required OutlineInputBorder inputBorder,
+    required String primaryCameraLabel,
     required List<Sensor> secondaryCameras,
   }) {
     final hintColor = scheme.onSurfaceVariant.withValues(alpha: 0.45);
@@ -1051,7 +1061,7 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     })>[
       (
         key: AppSettings.primaryCameraPortKey,
-        name: 'Caméra principale',
+        name: primaryCameraLabel,
         localIp: _localCameraIp.isNotEmpty ? _localCameraIp : 'Non configurée',
         defaultPort: draftSettings.primaryExternalPort,
       ),
@@ -1081,6 +1091,23 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
       theme: theme,
       scheme: scheme,
       borderColor: borderColor,
+      expandedHeaderAction: (_internetAccessEnabled && hasValidPublicUrl)
+          ? IconButton(
+              tooltip: 'Tester la connexion externe',
+              onPressed:
+                  _externalProbeRunning ? null : () => _probeExternalCameras(),
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              padding: EdgeInsets.zero,
+              icon: _externalProbeRunning
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh, size: 20),
+            )
+          : null,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1096,6 +1123,72 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
             ),
           ),
           if (_internetAccessEnabled) ...[
+            const SizedBox(height: 8),
+            ...camerasForNat.asMap().entries.map((entry) {
+              final index = entry.key;
+              final cam = entry.value;
+              final port = portForKey(cam.key, cam.defaultPort);
+              final publicHost = draftSettings.activePublicHost;
+              final publicUrl = publicHost.isNotEmpty
+                  ? IpResolverClient.buildExternalCameraBaseUrl(
+                      publicHost,
+                      port: port,
+                    )
+                  : null;
+              return Padding(
+                padding: EdgeInsets.only(top: index == 0 ? 0 : 8),
+                child: Container(
+                  key: ValueKey('external_cam_test_${cam.key}'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: inputFill,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              cam.name,
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              publicUrl ?? 'URL publique non définie',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontFamily:
+                                    publicUrl != null ? 'monospace' : null,
+                                color: publicUrl != null
+                                    ? scheme.onSurface
+                                    : scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      _buildConnectionIcon(
+                        reachable: publicUrl != null
+                            ? _externalReachable[cam.key]
+                            : false,
+                        loading: _externalProbeRunning && publicUrl != null,
+                        tooltip: _externalReachable[cam.key] == true
+                            ? 'Joignable depuis Internet'
+                            : 'Injoignable depuis Internet',
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }),
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 10),
               child: Divider(height: 1, color: borderColor),
@@ -1480,96 +1573,6 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
                 ),
               ),
             ],
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              child: Divider(height: 1, color: borderColor),
-            ),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    'Test de connexion externe',
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Tester la connexion externe',
-                  onPressed: (_externalProbeRunning || !hasValidPublicUrl)
-                      ? null
-                      : () => _probeExternalCameras(),
-                  icon: _externalProbeRunning
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.refresh, size: 20),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            ...camerasForNat.map((cam) {
-              final port = portForKey(cam.key, cam.defaultPort);
-              final publicHost = draftSettings.activePublicHost;
-              final publicUrl = publicHost.isNotEmpty
-                  ? IpResolverClient.buildExternalCameraBaseUrl(
-                      publicHost,
-                      port: port,
-                    )
-                  : null;
-              return Container(
-                margin: const EdgeInsets.only(bottom: 8),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 10,
-                ),
-                decoration: BoxDecoration(
-                  color: inputFill,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: borderColor),
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            cam.name,
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            publicUrl ?? 'URL publique non définie',
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              fontFamily:
-                                  publicUrl != null ? 'monospace' : null,
-                              color: publicUrl != null
-                                  ? scheme.onSurface
-                                  : scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    _buildConnectionIcon(
-                      reachable: publicUrl != null
-                          ? _externalReachable[cam.key]
-                          : false,
-                      loading: _externalProbeRunning && publicUrl != null,
-                      tooltip: _externalReachable[cam.key] == true
-                          ? 'Joignable depuis Internet'
-                          : 'Injoignable depuis Internet',
-                    ),
-                  ],
-                ),
-              );
-            }),
           ],
         ],
       ),
@@ -1728,6 +1731,7 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
           scheme: scheme,
           inputFill: inputFill,
           borderColor: borderColor,
+          primaryCameraLabel: appState.primaryCameraLabel,
           secondaryCameras: secondaryCameras,
           settingsButtonStyle: settingsButtonStyle,
         ),
@@ -1738,6 +1742,7 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
           inputFill: inputFill,
           borderColor: borderColor,
           inputBorder: inputBorder,
+          primaryCameraLabel: appState.primaryCameraLabel,
           secondaryCameras: secondaryCameras,
         ),
         const SizedBox(height: 12),
@@ -1961,7 +1966,7 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
                   'Activer les mises à jour de la caméra',
                 ),
                 subtitle: Text(
-                  appState.sensors.any((s) => s.isCamera)
+                  appState.sensors.any((s) => s.isSecondaryCamera)
                       ? 'Vérifie toutes les 6 h et installe alarme désarmée. '
                           'Les caméras secondaires suivent automatiquement la version de la caméra principale.'
                       : 'Vérifie toutes les 6 h et installe uniquement alarme désarmée',

@@ -89,6 +89,7 @@ class _FakeOpenQiaraNotifier extends OpenQiaraNotifier {
       webUiEnabled: initialWebUiEnabled,
       homeKitEnabled: initialHomeKitEnabled,
       cameraUpsideDown: initialCameraUpsideDown,
+      cameraBitrate: 'normal',
     );
   }
 
@@ -728,6 +729,7 @@ void main() {
     );
     final fakeResolver = _FakeIpResolverClient()..publicIp = '203.0.113.42';
     var onLocalNetwork = false;
+    var secondaryExternalReachable = false;
 
     await tester.pumpWidget(
       ProviderScope(
@@ -745,8 +747,9 @@ void main() {
                 authState: CameraAuthProbeState.authenticated,
               );
             }
-            // Seul le port 8353 répond en externe
-            if (baseUrl.contains(':8353')) {
+            // Port 8353 toujours joignable en externe ; 8354 contrôlé par secondaryExternalReachable
+            if (baseUrl.contains(':8353') ||
+                (secondaryExternalReachable && baseUrl.contains(':8354'))) {
               return const LocalCameraProbeResult(
                 cameraIp: '203.0.113.42',
                 authState: CameraAuthProbeState.authenticated,
@@ -774,19 +777,49 @@ void main() {
     await tester.tap(find.text('Accès depuis internet'));
     await tester.pumpAndSettle();
 
-    expect(find.text('URL de connexion du domicile'), findsOneWidget);
+    // Zones caméras placées juste après le switch (sans titre de sous-section, bouton refresh dans l'en-tête)
+    expect(find.text('Test de connexion externe'), findsNothing);
+    expect(find.byTooltip('Tester la connexion externe'), findsOneWidget);
+    expect(find.text('http://203.0.113.42:8353'), findsOneWidget);
+    expect(find.text('http://203.0.113.42:8354'), findsOneWidget);
     expect(
+      tester.getTopLeft(find.text('http://203.0.113.42:8353')).dy,
+      lessThan(tester.getTopLeft(find.text('URL de connexion du domicile')).dy),
+    );
+    expect(tester.widget<Icon>(find.byIcon(Icons.wifi)).color, Colors.green);
+    expect(
+      tester.widget<Icon>(find.byIcon(Icons.wifi_off)).color,
+      Colors.orange,
+    );
+
+    // Cliquer sur l'icône de relance dans l'en-tête relance le test pour toutes les caméras
+    secondaryExternalReachable = true;
+    await tester.tap(find.byTooltip('Tester la connexion externe'));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.wifi), findsNWidgets(2));
+    expect(find.byIcon(Icons.wifi_off), findsNothing);
+
+    expect(find.text('URL de connexion du domicile'), findsOneWidget);
+    await tester.scrollUntilVisible(
       find.text(
         'Veuillez paramétrer les redirections de port suivantes dans votre routeur',
       ),
-      findsOneWidget,
+      250,
+      scrollable: find.byType(Scrollable).first,
     );
+    await tester.pumpAndSettle();
     final fixedIpField = tester.widget<TextFormField>(
       find.widgetWithText(TextFormField, 'IP publique fixe'),
     );
     expect(fixedIpField.controller?.text, '203.0.113.42');
 
-    // Ports NAT par défaut : 8353 (principale) et 8354 (Garage), port interne 80
+    // Ports NAT par défaut : 8353 (principale) et 8354 (Salon), port interne 80
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('nat_port_30')),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
     final primaryPortField = tester.widget<TextFormField>(
       find.byKey(const ValueKey('nat_port___primary__')),
     );
@@ -801,21 +834,6 @@ void main() {
     expect(saved.internetAccessEnabled, isTrue);
     expect(saved.internetAccessMode, InternetAccessMode.fixedPublicIp);
     expect(saved.effectivePrimaryBaseUrl, 'http://203.0.113.42:8353');
-
-    // Test externe : principale (8353) joignable en vert, secondaire (8354) injoignable en orange
-    await tester.scrollUntilVisible(
-      find.text('Test de connexion externe'),
-      300,
-      scrollable: find.byType(Scrollable).first,
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('http://203.0.113.42:8353'), findsOneWidget);
-    expect(find.text('http://203.0.113.42:8354'), findsOneWidget);
-    expect(tester.widget<Icon>(find.byIcon(Icons.wifi)).color, Colors.green);
-    expect(
-      tester.widget<Icon>(find.byIcon(Icons.wifi_off)).color,
-      Colors.orange,
-    );
 
     // 2. Bascule sur Nom de domaine -> prise en compte immédiate sans bouton Enregistrer
     expect(find.text('Enregistrer la configuration Internet'), findsNothing);
@@ -857,7 +875,7 @@ void main() {
     // 3. Bascule sur IP dynamique hors domicile -> refresh désactivé et IP non écrasée
     fakeResolver.publicIp = '198.51.100.77';
     const dynamicRadioLabel =
-        'IP dynamique : (mise à jour automatique depuis le domicile)';
+        'IP dynamique : (mise à jour auto depuis le domicile)';
     await tester.scrollUntilVisible(
       find.text(dynamicRadioLabel),
       -250,
@@ -893,6 +911,12 @@ void main() {
     await tester.tap(find.text('Connexion depuis Internet'));
     await tester.pumpAndSettle();
 
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('refresh_dynamic_ip_button')),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
     final enabledRefreshBtn = tester.widget<IconButton>(
       find.byKey(const ValueKey('refresh_dynamic_ip_button')),
     );
@@ -900,7 +924,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('refresh_dynamic_ip_button')));
     await tester.pumpAndSettle();
 
-    expect(find.text('Dernière IP détectée : 198.51.100.77'), findsOneWidget);
+    expect(find.text('Dernière IP : 198.51.100.77'), findsOneWidget);
 
     saved = await storage.load();
     expect(saved.internetAccessMode, InternetAccessMode.dynamicPublicIp);
@@ -1257,13 +1281,10 @@ void main() {
     );
   });
 
-  testWidgets('CameraSensorCard affiche mouvement/cache sans batterie et gère mode nuit et mode manuel', (
+  testWidgets('CameraSensorCard affiche mouvement/cache sans batterie ni mode manuel et gère le mode nuit', (
     WidgetTester tester,
   ) async {
     bool? nightToggled;
-    bool? manualToggled;
-    bool opened = false;
-    bool closed = false;
 
     await tester.pumpWidget(
       MaterialApp(
@@ -1272,12 +1293,11 @@ void main() {
             camera: const CameraSensorState(
               motion: false,
               shutterOpen: false,
-              shutterFollows: 'away',
+              shutterFollows: 'all',
             ),
+            detect: const ['human'],
+            nightAllowed: true,
             onToggleNightAllowed: (v) async => nightToggled = v,
-            onToggleManualShutter: (v) async => manualToggled = v,
-            onOpenShutter: () async => opened = true,
-            onCloseShutter: () async => closed = true,
           ),
         ),
       ),
@@ -1292,73 +1312,23 @@ void main() {
     await tester.tap(find.text('Caméra'));
     await tester.pumpAndSettle();
 
-    final switchesAuto =
+    final switches =
         tester.widgetList<SwitchListTile>(find.byType(SwitchListTile)).toList();
-    expect(switchesAuto.length, 2);
-    expect(switchesAuto[0].value, isTrue);
-    expect(switchesAuto[0].onChanged, isNotNull);
-    expect(switchesAuto[1].value, isFalse);
-    expect(switchesAuto[1].onChanged, isNotNull);
+    // Détection des personnes, Détection des animaux, Autoriser en mode nuit
+    expect(switches.length, 3);
+    expect(switches[0].value, isTrue);
+    expect(switches[1].value, isFalse);
+    expect(switches[2].value, isTrue);
+    expect(switches[2].onChanged, isNotNull);
 
-    // En mode auto, Ouvrir et Fermer sont grisés (désactivés)
-    final openBtnAuto = tester.widget<OutlinedButton>(
-      find.widgetWithText(OutlinedButton, 'Ouvrir'),
-    );
-    final closeBtnAuto = tester.widget<OutlinedButton>(
-      find.widgetWithText(OutlinedButton, 'Fermer'),
-    );
-    expect(openBtnAuto.onPressed, isNull);
-    expect(closeBtnAuto.onPressed, isNull);
+    // Le mode manuel du cache objectif et les boutons Ouvrir/Fermer ne sont plus affichés
+    expect(find.text('Mode manuel du cache objectif'), findsNothing);
+    expect(find.text('Ouvrir'), findsNothing);
+    expect(find.text('Fermer'), findsNothing);
 
     await tester.tap(find.text('Autoriser en mode nuit'));
     await tester.pumpAndSettle();
     expect(nightToggled, isFalse);
-
-    await tester.tap(find.text('Mode manuel du cache objectif'));
-    await tester.pumpAndSettle();
-    expect(manualToggled, isTrue);
-
-    // Passe en mode manuel (shutter_follows == 'none')
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: CameraSensorCard(
-            camera: const CameraSensorState(
-              motion: false,
-              shutterOpen: false,
-              shutterFollows: 'none',
-              rememberedNightAllowed: false,
-            ),
-            onToggleNightAllowed: (v) async => nightToggled = v,
-            onToggleManualShutter: (v) async => manualToggled = v,
-            onOpenShutter: () async => opened = true,
-            onCloseShutter: () async => closed = true,
-          ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    final switchesManual =
-        tester.widgetList<SwitchListTile>(find.byType(SwitchListTile)).toList();
-    // Autoriser en mode nuit est grisé, Mode manuel est coché
-    expect(switchesManual[0].value, isFalse);
-    expect(switchesManual[0].onChanged, isNull);
-    expect(switchesManual[1].value, isTrue);
-    expect(switchesManual[1].onChanged, isNotNull);
-
-    // Ouvrir et Fermer sont actifs
-    await tester.tap(find.widgetWithText(OutlinedButton, 'Ouvrir'));
-    await tester.pumpAndSettle();
-    expect(opened, isTrue);
-
-    await tester.tap(find.widgetWithText(OutlinedButton, 'Fermer'));
-    await tester.pumpAndSettle();
-    expect(closed, isTrue);
-
-    await tester.tap(find.text('Mode manuel du cache objectif'));
-    await tester.pumpAndSettle();
-    expect(manualToggled, isFalse);
   });
 
   group('buildAlarmNotification', () {
@@ -1933,13 +1903,10 @@ void main() {
     expect(fakeNotifier, isNotNull);
   });
 
-  testWidgets('CameraSensorCard pour une caméra secondaire affiche détection/clapet, options nuit/manuel, Ouvrir/Fermer, Renommer et Supprimer', (
+  testWidgets('CameraSensorCard pour une caméra secondaire affiche détection/clapet, option nuit, Renommer et Supprimer (sans mode manuel)', (
     WidgetTester tester,
   ) async {
     bool nightAllowed = false;
-    bool manualShutter = false;
-    bool opened = false;
-    bool closed = false;
     String? renamedTo;
     bool deleted = false;
 
@@ -1954,19 +1921,16 @@ void main() {
                 detectionLabel: 'Personne détectée',
                 isAlert: true,
                 reachable: true,
+                detect: const ['human'],
+                nightAllowed: nightAllowed,
                 camera: CameraSensorState(
                   motion: true,
                   shutterOpen: true,
-                  shutterFollows:
-                      manualShutter ? 'none' : (nightAllowed ? 'away' : 'all'),
+                  shutterFollows: 'all',
                   rememberedNightAllowed: nightAllowed,
                 ),
                 onToggleNightAllowed: (v) async =>
                     setState(() => nightAllowed = v),
-                onToggleManualShutter: (v) async =>
-                    setState(() => manualShutter = v),
-                onOpenShutter: () async => opened = true,
-                onCloseShutter: () async => closed = true,
                 onRename: (label) async => renamedTo = label,
                 onDelete: () async => deleted = true,
               ),
@@ -1986,9 +1950,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Autoriser en mode nuit'), findsOneWidget);
-    expect(find.text('Mode manuel du cache objectif'), findsOneWidget);
-    expect(find.text('Ouvrir'), findsOneWidget);
-    expect(find.text('Fermer'), findsOneWidget);
+    expect(find.text('Mode manuel du cache objectif'), findsNothing);
+    expect(find.text('Ouvrir'), findsNothing);
+    expect(find.text('Fermer'), findsNothing);
     expect(find.text('Renommer'), findsOneWidget);
     expect(find.text('Supprimer'), findsOneWidget);
 
@@ -1996,21 +1960,6 @@ void main() {
     await tester.tap(find.text('Autoriser en mode nuit'));
     await tester.pumpAndSettle();
     expect(nightAllowed, isTrue);
-
-    // Active le mode manuel -> débloque Ouvrir / Fermer
-    await tester.tap(find.text('Mode manuel du cache objectif'));
-    await tester.pumpAndSettle();
-    expect(manualShutter, isTrue);
-
-    await tester.ensureVisible(find.text('Ouvrir'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Ouvrir'));
-    await tester.pumpAndSettle();
-    expect(opened, isTrue);
-
-    await tester.tap(find.text('Fermer'));
-    await tester.pumpAndSettle();
-    expect(closed, isTrue);
 
     // Renommer
     await tester.tap(find.text('Renommer'));
@@ -2760,7 +2709,7 @@ void main() {
     expect(updated.effectivePrimaryBaseUrl, 'http://92.162.140.99:8353');
   });
 
-  testWidgets('CameraStartupCountdown décompte 6→1 (principale) et 3→1 (secondaire) puis bascule en attente fluide', (
+  testWidgets('CameraStartupCountdown décompte 3→1 par défaut puis bascule en attente fluide', (
     WidgetTester tester,
   ) async {
     await tester.pumpWidget(
@@ -2769,20 +2718,19 @@ void main() {
           body: SizedBox(
             width: 360,
             height: 202,
-            child: CameraStartupCountdown(countdownSeconds: 6),
+            child: CameraStartupCountdown(),
           ),
         ),
       ),
     );
 
-    expect(find.text('6'), findsOneWidget);
+    expect(find.text('3'), findsOneWidget);
     expect(find.text('Ouverture du flux vidéo…'), findsOneWidget);
 
-    for (var expected = 5; expected >= 1; expected--) {
-      await tester.pump(const Duration(seconds: 1));
-      expect(find.text('$expected'), findsOneWidget);
-    }
-
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('2'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('1'), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('0'), findsNothing);
     expect(
@@ -2790,36 +2738,9 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('Connexion au flux…'), findsOneWidget);
-
-    // Variante caméra secondaire (3 s)
-    await tester.pumpWidget(
-      const MaterialApp(
-        home: Scaffold(
-          body: SizedBox(
-            width: 360,
-            height: 202,
-            child: CameraStartupCountdown(
-              key: ValueKey('secondary_countdown'),
-              countdownSeconds: 3,
-            ),
-          ),
-        ),
-      ),
-    );
-
-    expect(find.text('3'), findsOneWidget);
-    await tester.pump(const Duration(seconds: 1));
-    expect(find.text('2'), findsOneWidget);
-    await tester.pump(const Duration(seconds: 1));
-    expect(find.text('1'), findsOneWidget);
-    await tester.pump(const Duration(seconds: 1));
-    expect(
-      find.byKey(const ValueKey('countdown_connecting_icon')),
-      findsOneWidget,
-    );
   });
 
-  testWidgets('CameraTileCard affiche le compte à rebours (6 s principale / 3 s secondaire) et l\'arrête dès que le flux démarre', (
+  testWidgets('CameraTileCard affiche le compte à rebours (3 s) et l\'arrête dès que le flux démarre', (
     WidgetTester tester,
   ) async {
     bool isLoading = true;
@@ -2841,7 +2762,7 @@ void main() {
                   activeVideoController: null,
                   isPlaying: false,
                   isLoadingStream: isLoading,
-                  countdownSeconds: 6,
+                  countdownSeconds: 3,
                   actionInProgress: false,
                   onPlay: () async {},
                   onStop: () async {},
@@ -2855,10 +2776,10 @@ void main() {
 
     await tester.pump();
     expect(find.byType(CameraStartupCountdown), findsOneWidget);
-    expect(find.text('6'), findsOneWidget);
+    expect(find.text('3'), findsOneWidget);
 
-    await tester.pump(const Duration(seconds: 2));
-    expect(find.text('4'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('2'), findsOneWidget);
 
     final playBtn = tester.widget<OutlinedButton>(
       find.ancestor(
@@ -3416,7 +3337,7 @@ void main() {
     expect(find.text('Enregistrer les délais'), findsNothing);
   });
 
-  testWidgets('RoomGroupSection en lecture seule (Non localisé) masque flèches, Capteurs et Supprimer', (
+  testWidgets('RoomGroupSection en lecture seule (Non localisé) masque flèches, Capteurs, Supprimer et tuile Environnement', (
     WidgetTester tester,
   ) async {
     await tester.pumpWidget(
@@ -3425,6 +3346,11 @@ void main() {
           body: RoomGroupSection(
             room: RoomGroup(id: '__unassigned__', name: 'Non localisé'),
             readOnly: true,
+            cameraEnvironment: RoomCameraEnvironment(
+              hasCamera: true,
+              temperature: 21,
+              air: CameraAirQuality(quality: 'excellent', eco2: 450, tvoc: 40),
+            ),
             children: [Text('Porte entrée')],
           ),
         ),
@@ -3438,7 +3364,760 @@ void main() {
     expect(find.text('Supprimer'), findsNothing);
     expect(find.byIcon(Icons.arrow_upward), findsNothing);
     expect(find.byIcon(Icons.arrow_downward), findsNothing);
+    expect(find.byKey(const ValueKey('room_env___unassigned__')), findsNothing);
+    expect(find.text('Température'), findsNothing);
+    expect(find.text('Qualité de l\'air'), findsNothing);
   });
+
+  test('Nouvelle API openqiarad : Sensor main/detect/air/health, filtrage caméra principale et client bitrate/detect', () async {
+    final mainCam = Sensor.fromJson({
+      'id': 1,
+      'type': 'CAM',
+      'main': true,
+      'label': 'Salon Hub',
+      'night_allowed': true,
+      'instant': true,
+      'detect': ['human', 'pet'],
+      'shutter_open': true,
+      'human': true,
+      'pet': false,
+      'reachable': true,
+      'air': {'quality': 'good', 'eco2': 672, 'tvoc': 183},
+      'health': {
+        'cpu_temp': 61,
+        'memory_mb': 64,
+        'data_used': 59,
+        'media_used': 2,
+        'booted_at': '2026-12-28T10:00:00Z',
+      },
+    });
+    final satCam = Sensor.fromJson({
+      'id': 30,
+      'type': 'CAM',
+      'label': 'Garage',
+      'night_allowed': false,
+      'instant': false,
+      'detect': ['human'],
+      'host': '192.168.1.21',
+      'reachable': true,
+    });
+
+    expect(mainCam.isCamera, isTrue);
+    expect(mainCam.isMainCamera, isTrue);
+    expect(mainCam.isSecondaryCamera, isFalse);
+    expect(mainCam.typeLabel, 'Caméra principale');
+    expect(mainCam.detectHuman, isTrue);
+    expect(mainCam.detectPet, isTrue);
+    expect(mainCam.air?.qualityLabel, 'Bonne');
+    expect(mainCam.air?.eco2, 672);
+    expect(mainCam.air?.tvoc, 183);
+    expect(
+      mainCam.health?.summaryLabel,
+      'CPU 61 °C · RAM 64 Mo · /data 59 % · /media 2 %',
+    );
+
+    expect(satCam.isCamera, isTrue);
+    expect(satCam.isMainCamera, isFalse);
+    expect(satCam.isSecondaryCamera, isTrue);
+    expect(satCam.detectHuman, isTrue);
+    expect(satCam.detectPet, isFalse);
+
+    final state = OpenQiaraState(sensors: [mainCam, satCam]);
+    expect(state.mainCameraSensor?.id, 1);
+    expect(state.secondaryCameraSensors.map((s) => s.id), [30]);
+    expect(state.nonMainSensors.map((s) => s.id), [30]);
+
+    // Vérifie PUT /sensors/{id} avec detect et PUT /config/camera avec bitrate
+    await HttpOverrides.runWithHttpOverrides(() async {
+      Map<String, dynamic>? lastSensorPut;
+      Map<String, dynamic>? lastCamPut;
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((req) async {
+        final raw = await utf8.decoder.bind(req).join();
+        if (req.method == 'PUT' && req.uri.path == '/api/v1/sensors/1') {
+          lastSensorPut = jsonDecode(raw) as Map<String, dynamic>;
+          req.response.statusCode = 200;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write('{"ok":true}');
+          await req.response.close();
+          return;
+        }
+        if (req.method == 'PUT' && req.uri.path == '/api/v1/config/camera') {
+          lastCamPut = jsonDecode(raw) as Map<String, dynamic>;
+          req.response.statusCode = 200;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(
+            '{"upside_down":false,"bitrate":"high","reboot_required":true}',
+          );
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+
+      final client = OpenQiaraClient(
+        baseUrl: 'http://127.0.0.1:${server.port}',
+        adminPassword: '',
+      );
+      await client.updateSensor(1, detect: ['human']);
+      expect(lastSensorPut, {'detect': ['human']});
+
+      final res = await client.setCameraBitrate('high');
+      expect(lastCamPut, {'bitrate': 'high'});
+      expect(res.bitrate, 'high');
+      expect(res.rebootRequired, isTrue);
+    }, _PassthroughHttpOverrides());
+  });
+
+  testWidgets('CameraSensorCard affiche air/santé, detect (Personnes/Animaux), instantané et SettingsForm masque le débit élevé', (
+    WidgetTester tester,
+  ) async {
+    List<String>? updatedDetect;
+    bool? updatedInstant;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: CameraSensorCard(
+              camera: const CameraSensorState(
+                motion: false,
+                shutterOpen: true,
+                shutterFollows: 'all',
+              ),
+              air: const CameraAirQuality(
+                quality: 'excellent',
+                eco2: 450,
+                tvoc: 42,
+              ),
+              health: const CameraHealth(
+                cpuTemp: 58,
+                memoryMb: 62,
+                dataUsed: 51,
+                mediaUsed: 4,
+              ),
+              detect: const ['human'],
+              nightAllowed: false,
+              instant: false,
+              onToggleNightAllowed: (_) async {},
+              onUpdateDetect: (next) async => updatedDetect = next,
+              onToggleInstant: (v) async => updatedInstant = v,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Déplie la tuile : plus de zone info inline, détections en 2 SwitchListTile + séparateur
+    await tester.tap(find.text('Caméra'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Qualité de l\'air :'), findsNothing);
+    expect(find.textContaining('Santé :'), findsNothing);
+    expect(find.text('Sensibilité : détection des'), findsNothing);
+    expect(find.text('Détection des personnes'), findsOneWidget);
+    expect(find.text('Détection des animaux'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('camera_detect_alarm_divider')),
+      findsOneWidget,
+    );
+    expect(find.text('Déclenchement instantané'), findsOneWidget);
+    expect(find.text('Autoriser en mode nuit'), findsOneWidget);
+    expect(find.text('Mode manuel du cache objectif'), findsNothing);
+
+    await tester.tap(find.text('Détection des animaux'));
+    await tester.pumpAndSettle();
+    expect(updatedDetect, ['human', 'pet']);
+
+    await tester.tap(find.text('Déclenchement instantané'));
+    await tester.pumpAndSettle();
+    expect(updatedInstant, isTrue);
+
+    // Clic sur le logo de la caméra -> ouvre la popup d'infos (Qualité de l'air, Santé, CPU, RAM...)
+    await tester.tap(find.byKey(const ValueKey('camera_info_logo_button')));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(AlertDialog), findsOneWidget);
+    expect(find.text('Qualité de l\'air'), findsOneWidget);
+    expect(find.text('Excellente'), findsOneWidget);
+    expect(find.text('450 ppm'), findsOneWidget);
+    expect(find.text('42 ppb'), findsOneWidget);
+    expect(find.text('Santé'), findsOneWidget);
+    expect(find.text('58 °C'), findsOneWidget);
+    expect(find.text('62 Mo'), findsOneWidget);
+    expect(find.text('51 %'), findsOneWidget);
+    expect(find.text('4 %'), findsOneWidget);
+
+    await tester.tap(find.text('Fermer'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+
+    // Vérifie que le switch Débit vidéo élevé n'existe plus dans SettingsForm (tuile Système)
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          settingsStorageProvider.overrideWithValue(_FakeSettingsStorage()),
+          openQiaraProvider.overrideWith(_FakeOpenQiaraNotifier.new),
+        ],
+        child: const MaterialApp(home: Scaffold(body: SettingsForm())),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Système'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Débit vidéo élevé'), findsNothing);
+  });
+
+  testWidgets('CameraSensorCard masque les options quand ni Personnes ni Animaux ne sont cochés', (
+    WidgetTester tester,
+  ) async {
+    var detect = <String>['human'];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) => SingleChildScrollView(
+              child: CameraSensorCard(
+                camera: const CameraSensorState(
+                  motion: false,
+                  shutterOpen: true,
+                  shutterFollows: 'all',
+                ),
+                detect: detect,
+                nightAllowed: false,
+                instant: false,
+                onUpdateDetect: (next) async => setState(() => detect = next),
+                onToggleInstant: (_) async {},
+                onToggleNightAllowed: (_) async {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Caméra'));
+    await tester.pumpAndSettle();
+
+    // Avec Détection des personnes cochée : séparateur, Déclenchement instantané et Autoriser en mode nuit visibles
+    expect(find.text('Détection des personnes'), findsOneWidget);
+    expect(find.text('Détection des animaux'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('camera_detect_alarm_divider')),
+      findsOneWidget,
+    );
+    expect(find.text('Déclenchement instantané'), findsOneWidget);
+    expect(find.text('Autoriser en mode nuit'), findsOneWidget);
+    expect(find.text('Mode manuel du cache objectif'), findsNothing);
+
+    // Décocher Détection des personnes -> masque séparateur et options
+    await tester.tap(find.text('Détection des personnes'));
+    await tester.pumpAndSettle();
+
+    expect(detect, isEmpty);
+    expect(
+      find.byKey(const ValueKey('camera_detect_alarm_divider')),
+      findsNothing,
+    );
+    expect(find.text('Déclenchement instantané'), findsNothing);
+    expect(find.text('Autoriser en mode nuit'), findsNothing);
+
+    // Recocher Détection des animaux -> réaffiche séparateur et options
+    await tester.tap(find.text('Détection des animaux'));
+    await tester.pumpAndSettle();
+
+    expect(detect, ['pet']);
+    expect(
+      find.byKey(const ValueKey('camera_detect_alarm_divider')),
+      findsOneWidget,
+    );
+    expect(find.text('Déclenchement instantané'), findsOneWidget);
+    expect(find.text('Autoriser en mode nuit'), findsOneWidget);
+  });
+
+  test('OpenQiaraNotifier force bitrate=normal, shutter_follows=all et garde shutter_follows=all lors de setCameraNightAllowed', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+
+      final cameraPuts = <Map<String, dynamic>>[];
+      final alarmPuts = <Map<String, dynamic>>[];
+      final sensorPuts = <Map<String, dynamic>>[];
+      var currentBitrate = 'high';
+      var currentShutterFollows = 'away';
+
+      server.listen((req) async {
+        req.response.headers.contentType = ContentType.json;
+        if (req.method == 'GET' && req.uri.path == '/api/v1/status') {
+          req.response.write(jsonEncode({
+            'uptime': 100,
+            'mqtt_connected': false,
+            'sensor_count': 1,
+            'version': 'v1.5.0',
+          }));
+          await req.response.close();
+          return;
+        }
+        if (req.method == 'GET' && req.uri.path == '/api/v1/alarm') {
+          req.response.write(jsonEncode({'state': 'disarmed'}));
+          await req.response.close();
+          return;
+        }
+        if (req.method == 'GET' && req.uri.path == '/api/v1/sensors') {
+          req.response.write(jsonEncode([
+            {
+              'id': 1,
+              'type': 'CAM',
+              'main': true,
+              'label': 'Caméra principale',
+              'night_allowed': false,
+              'instant': false,
+              'detect': ['human'],
+              'shutter_open': false,
+            },
+          ]));
+          await req.response.close();
+          return;
+        }
+        if (req.method == 'PUT' && req.uri.path == '/api/v1/sensors/1') {
+          final body = await utf8.decoder.bind(req).join();
+          sensorPuts.add(Map<String, dynamic>.from(jsonDecode(body) as Map));
+          req.response.write(jsonEncode({'ok': true}));
+          await req.response.close();
+          return;
+        }
+        if (req.method == 'GET' && req.uri.path == '/api/v1/config/camera') {
+          req.response.write(jsonEncode({
+            'upside_down': false,
+            'bitrate': currentBitrate,
+          }));
+          await req.response.close();
+          return;
+        }
+        if (req.method == 'PUT' && req.uri.path == '/api/v1/config/camera') {
+          final body = await utf8.decoder.bind(req).join();
+          final decoded = Map<String, dynamic>.from(jsonDecode(body) as Map);
+          cameraPuts.add(decoded);
+          currentBitrate = decoded['bitrate']?.toString() ?? currentBitrate;
+          req.response.write(jsonEncode({
+            'upside_down': false,
+            'bitrate': currentBitrate,
+            'reboot_required': true,
+          }));
+          await req.response.close();
+          return;
+        }
+        if (req.method == 'GET' && req.uri.path == '/api/v1/config/alarm') {
+          req.response.write(jsonEncode({
+            'shutter_follows': currentShutterFollows,
+            'siren_sounds': 'all',
+          }));
+          await req.response.close();
+          return;
+        }
+        if (req.method == 'PUT' && req.uri.path == '/api/v1/config/alarm') {
+          final body = await utf8.decoder.bind(req).join();
+          final decoded = Map<String, dynamic>.from(jsonDecode(body) as Map);
+          alarmPuts.add(decoded);
+          currentShutterFollows =
+              decoded['shutter_follows']?.toString() ?? currentShutterFollows;
+          req.response.write(jsonEncode({'ok': true}));
+          await req.response.close();
+          return;
+        }
+        if (req.method == 'GET' && req.uri.path == '/api/v1/config/update') {
+          req.response.write(jsonEncode({'auto': false}));
+          await req.response.close();
+          return;
+        }
+        if (req.method == 'GET' && req.uri.path == '/api/v1/config/web') {
+          req.response.write(jsonEncode({'enabled': true}));
+          await req.response.close();
+          return;
+        }
+        if (req.method == 'GET' && req.uri.path == '/api/v1/config/homekit') {
+          req.response.write(jsonEncode({'enabled': false}));
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+
+      final storage = _FakeSettingsStorage();
+      await storage.save(
+        AppSettings(
+          localCameraIp: '127.0.0.1',
+          internetAccessEnabled: true,
+          internetAccessMode: InternetAccessMode.fixedPublicIp,
+          fixedPublicIp: '127.0.0.1',
+          cameraExternalPorts: {
+            AppSettings.primaryCameraPortKey: server.port,
+          },
+          adminPassword: '',
+          backgroundMonitoring: false,
+        ),
+      );
+      final container = ProviderContainer(
+        overrides: [
+          settingsStorageProvider.overrideWithValue(storage),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      // Attend le chargement des réglages et l'initialisation de la session
+      await container.read(settingsProvider.future);
+      final sub = container.listen(openQiaraProvider, (_, __) {});
+      addTearDown(sub.close);
+      for (var i = 0; i < 40; i++) {
+        if (cameraPuts.isNotEmpty &&
+            alarmPuts.isNotEmpty &&
+            container.read(openQiaraProvider).mainCameraSensor != null) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+
+      // Bitrate forcé à 'normal' et shutter_follows forcé à 'all'
+      expect(cameraPuts, [{'bitrate': 'normal'}]);
+      expect(alarmPuts, [{'shutter_follows': 'all'}]);
+      expect(container.read(openQiaraProvider).cameraBitrate, 'normal');
+      expect(container.read(openQiaraProvider).camera.shutterFollows, 'all');
+
+      // Autoriser en mode nuit sur la caméra principale met à jour night_allowed
+      // sans jamais modifier shutter_follows (reste à 'all')
+      alarmPuts.clear();
+      await container
+          .read(openQiaraProvider.notifier)
+          .setCameraNightAllowed(true);
+      expect(sensorPuts, [{'night_allowed': true}]);
+      expect(alarmPuts, isEmpty);
+      expect(
+        container.read(openQiaraProvider).mainCameraSensor?.nightAllowed,
+        isTrue,
+      );
+      expect(container.read(openQiaraProvider).camera.shutterFollows, 'all');
+    }, _PassthroughHttpOverrides());
+  });
+
+  testWidgets('RoomGroupSection gère Environnement conditionnel (caméra + température capteur) et repli accordéon', (
+    WidgetTester tester,
+  ) async {
+    final mainCam = Sensor.fromJson({
+      'id': 1,
+      'type': 'CAM',
+      'main': true,
+      'label': 'Caméra principale',
+      'air': {'quality': 'excellent', 'eco2': 440, 'tvoc': 38},
+    });
+    final secondCam = Sensor.fromJson({
+      'id': 20,
+      'type': 'CAM',
+      'label': 'Caméra Salon',
+      'air': {'quality': 'moderate', 'eco2': 890, 'tvoc': 215},
+    });
+    final pirWithTemp = Sensor.fromJson({
+      'id': 12,
+      'type': 'PIR',
+      'label': 'Détecteur Salon',
+      'temperature': 24,
+    });
+    final doorNoTemp = Sensor.fromJson({
+      'id': 3,
+      'type': 'DWS',
+      'label': 'Porte',
+    });
+    final sensorByKey = {
+      secondCam.sensorKey: secondCam,
+      pirWithTemp.sensorKey: pirWithTemp,
+      doorNoTemp.sensorKey: doorNoTemp,
+    };
+
+    // 1. Aucune caméra et aucun capteur température -> null (tuile masquée)
+    expect(
+      resolveFirstRoomCameraEnvironment(
+        [doorNoTemp.sensorKey],
+        mainCamera: mainCam,
+        sensorByKey: sensorByKey,
+      ),
+      isNull,
+    );
+
+    // 2. Caméra sans capteur température -> air/particules visibles, température masquée
+    final envCamOnly = resolveFirstRoomCameraEnvironment(
+      [RoomGroup.primaryCameraSensorKey, doorNoTemp.sensorKey],
+      mainCamera: mainCam,
+      sensorByKey: sensorByKey,
+    );
+    expect(envCamOnly, isNotNull);
+    expect(envCamOnly!.hasCamera, isTrue);
+    expect(envCamOnly.showAir, isTrue);
+    expect(envCamOnly.showTemperature, isFalse);
+    expect(envCamOnly.air?.qualityLabel, 'Excellente');
+    expect(envCamOnly.air?.tvoc, 38);
+
+    // 3. Capteur température sans caméra -> température visible, air/particules masqués
+    final envTempOnly = resolveFirstRoomCameraEnvironment(
+      [pirWithTemp.sensorKey, doorNoTemp.sensorKey],
+      mainCamera: mainCam,
+      sensorByKey: sensorByKey,
+    );
+    expect(envTempOnly, isNotNull);
+    expect(envTempOnly!.hasCamera, isFalse);
+    expect(envTempOnly.showAir, isFalse);
+    expect(envTempOnly.showTemperature, isTrue);
+    expect(envTempOnly.temperature, 24);
+
+    // 4. Plusieurs caméras + capteur température -> 1ère caméra affichée + température du capteur
+    final envBoth = resolveFirstRoomCameraEnvironment(
+      [secondCam.sensorKey, RoomGroup.primaryCameraSensorKey, pirWithTemp.sensorKey],
+      mainCamera: mainCam,
+      sensorByKey: sensorByKey,
+    );
+    expect(envBoth, isNotNull);
+    expect(envBoth!.hasCamera, isTrue);
+    expect(envBoth.temperature, 24);
+    expect(envBoth.air?.qualityLabel, 'Modérée');
+    expect(envBoth.air?.tvoc, 215);
+
+    // Rendu widget sur écran étroit (360px) avec accordéon + 4 cas
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    String? expandedId = 'r1';
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) => SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Column(
+                children: [
+                  RoomGroupSection(
+                    room: const RoomGroup(id: 'r1', name: 'Salon'),
+                    expanded: expandedId == 'r1',
+                    onToggleExpand: () => setState(
+                      () => expandedId = expandedId == 'r1' ? null : 'r1',
+                    ),
+                    canMoveDown: true,
+                    onMoveDown: () {},
+                    onEditSensors: () {},
+                    onDelete: () {},
+                    cameraEnvironment: envBoth,
+                    children: const [Text('Caméra Salon')],
+                  ),
+                  RoomGroupSection(
+                    room: const RoomGroup(id: 'r2', name: 'Chambre'),
+                    expanded: expandedId == 'r2',
+                    onToggleExpand: () => setState(
+                      () => expandedId = expandedId == 'r2' ? null : 'r2',
+                    ),
+                    cameraEnvironment: envTempOnly,
+                    children: const [Text('Détecteur Chambre')],
+                  ),
+                  RoomGroupSection(
+                    room: const RoomGroup(id: 'r3', name: 'Entrée'),
+                    expanded: expandedId == 'r3',
+                    onToggleExpand: () => setState(
+                      () => expandedId = expandedId == 'r3' ? null : 'r3',
+                    ),
+                    cameraEnvironment: envCamOnly,
+                    children: const [Text('Caméra principale')],
+                  ),
+                  RoomGroupSection(
+                    room: const RoomGroup(id: 'r4', name: 'Couloir'),
+                    expanded: expandedId == 'r4',
+                    onToggleExpand: () => setState(
+                      () => expandedId = expandedId == 'r4' ? null : 'r4',
+                    ),
+                    children: const [Text('Porte')],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Salon (r1) déplié : 1 seule ligne (Température + Qualité de l'air, sans Particules/TVOC), affiché en premier
+    expect(find.text('Environnement'), findsNothing);
+    expect(find.text('Température'), findsOneWidget);
+    expect(find.text('24 °C'), findsOneWidget);
+    expect(find.text('Qualité de l\'air'), findsOneWidget);
+    expect(find.text('Modérée'), findsOneWidget);
+    expect(find.text('Particules'), findsNothing);
+    expect(find.textContaining('TVOC'), findsNothing);
+    expect(find.text('215 ppb'), findsNothing);
+    final ecoIcon = tester.widget<Icon>(find.byIcon(Icons.eco_outlined));
+    expect(ecoIcon.color, Colors.green);
+    final envCardFinder = find.byKey(const ValueKey('room_env_r1'));
+    expect(
+      tester.getTopLeft(envCardFinder).dy,
+      lessThan(tester.getTopLeft(find.text('Caméra Salon')).dy),
+    );
+    // Le fond de la tuile Environnement correspond au fond de la tuile Pièce
+    final roomContainer = tester.widget<Container>(
+      find.byKey(const ValueKey('room_group_r1')),
+    );
+    final roomBgColor =
+        (roomContainer.decoration as BoxDecoration).color;
+    final envCard = tester.widget<Card>(
+      find.descendant(of: envCardFinder, matching: find.byType(Card)),
+    );
+    expect(envCard.color, roomBgColor);
+    final tempY = tester.getCenter(find.text('Température')).dy;
+    final airY = tester.getCenter(find.text('Qualité de l\'air')).dy;
+    expect((tempY - airY).abs(), lessThan(2.0));
+    expect(
+      tester.getCenter(find.text('Température')).dx,
+      lessThan(tester.getCenter(find.text('Qualité de l\'air')).dx),
+    );
+    // Les autres pièces sont repliées (accordéon)
+    expect(find.text('Détecteur Chambre'), findsNothing);
+    expect(find.text('Porte'), findsNothing);
+
+    // Ouvrir Chambre (r2, température seule sans caméra) replie Salon (r1)
+    await tester.tap(find.byKey(const ValueKey('room_header_r2')));
+    await tester.pumpAndSettle();
+    expect(find.text('Caméra Salon'), findsNothing);
+    expect(find.byKey(const ValueKey('room_env_r2')), findsOneWidget);
+    expect(find.text('Température'), findsOneWidget);
+    expect(find.text('24 °C'), findsOneWidget);
+    expect(find.text('Qualité de l\'air'), findsNothing);
+    expect(find.text('Particules'), findsNothing);
+
+    // Ouvrir Entrée (r3, caméra seule sans température) replie Chambre (r2)
+    await tester.tap(find.byKey(const ValueKey('room_header_r3')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('room_env_r3')), findsOneWidget);
+    expect(find.text('Température'), findsNothing);
+    expect(find.text('Qualité de l\'air'), findsOneWidget);
+    expect(find.text('Excellente'), findsOneWidget);
+    expect(find.text('Particules'), findsNothing);
+    expect(find.text('38 ppb'), findsNothing);
+
+    // Ouvrir Couloir (r4, ni caméra ni température) -> aucune tuile Environnement
+    await tester.tap(find.byKey(const ValueKey('room_header_r4')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('room_env_r4')), findsNothing);
+    expect(find.text('Porte'), findsOneWidget);
+
+    // Replier Couloir (r4) -> toutes les pièces sont repliées
+    await tester.tap(find.byKey(const ValueKey('room_header_r4')));
+    await tester.pumpAndSettle();
+    expect(find.text('Porte'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Caméra principale : renommage sans suppression et propagation du nom dans Réglages', (
+    WidgetTester tester,
+  ) async {
+    final renamedMainCam = Sensor.fromJson({
+      'id': 1,
+      'type': 'CAM',
+      'main': true,
+      'label': 'Séjour',
+      'detect': ['human'],
+    });
+    expect(
+      const OpenQiaraState().primaryCameraLabel,
+      'Caméra principale',
+    );
+    expect(
+      OpenQiaraState(sensors: [renamedMainCam]).primaryCameraLabel,
+      'Séjour',
+    );
+
+    String? renamedTo;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: CameraSensorCard(
+            title: renamedMainCam.label,
+            subtitle: 'Caméra principale',
+            camera: const CameraSensorState(
+              shutterOpen: false,
+              shutterFollows: 'all',
+            ),
+            detect: const ['human'],
+            onToggleNightAllowed: (_) async {},
+            onRename: (label) async => renamedTo = label,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Séjour'));
+    await tester.pumpAndSettle();
+    expect(find.text('Renommer'), findsOneWidget);
+    expect(find.text('Supprimer'), findsNothing);
+
+    await tester.tap(find.text('Renommer'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ),
+      'Hall',
+    );
+    await tester.tap(find.text('Enregistrer'));
+    await tester.pumpAndSettle();
+    expect(renamedTo, 'Hall');
+
+    // Vérifie la propagation du nom personnalisé dans SettingsForm
+    final storage = _FakeSettingsStorage();
+    await storage.save(
+      const AppSettings(
+        adminPassword: '',
+        localCameraIp: '192.168.1.50',
+        internetAccessEnabled: true,
+        internetAccessMode: InternetAccessMode.fixedPublicIp,
+        fixedPublicIp: '82.123.45.67',
+      ),
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          settingsStorageProvider.overrideWithValue(storage),
+          openQiaraProvider.overrideWith(
+            () => _FakeOpenQiaraNotifierWithSensors([renamedMainCam]),
+          ),
+        ],
+        child: const MaterialApp(home: Scaffold(body: SettingsForm())),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Connexion depuis le domicile affiche le nom personnalisé
+    expect(find.text('Séjour'), findsOneWidget);
+    // Connexion depuis Internet reprend aussi le nom personnalisé
+    await tester.tap(find.text('Connexion depuis Internet'));
+    await tester.pumpAndSettle();
+    expect(find.text('Séjour'), findsWidgets);
+  });
+}
+
+class _FakeOpenQiaraNotifierWithSensors extends _FakeOpenQiaraNotifier {
+  final List<Sensor> _sensors;
+
+  _FakeOpenQiaraNotifierWithSensors(this._sensors);
+
+  @override
+  OpenQiaraState build() => super.build().copyWith(sensors: _sensors);
 }
 
 class _PairingFakeOpenQiaraNotifier extends _FakeOpenQiaraNotifier {

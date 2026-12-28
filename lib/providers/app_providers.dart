@@ -440,6 +440,7 @@ class OpenQiaraState {
   final bool? webUiEnabled;
   final bool? homeKitEnabled;
   final bool? cameraUpsideDown;
+  final String? cameraBitrate;
   final bool commandInProgress;
   final String? lastMessage;
 
@@ -449,15 +450,35 @@ class OpenQiaraState {
     this.status,
     this.alarm,
     this.sensors = const [],
-    this.camera = const CameraSensorState(),
+    this.camera = const CameraSensorState(shutterFollows: 'all'),
     this.sirenConfig = const SirenConfigState(),
     this.autoUpdateEnabled,
     this.webUiEnabled,
     this.homeKitEnabled,
     this.cameraUpsideDown,
+    this.cameraBitrate,
     this.commandInProgress = false,
     this.lastMessage,
   });
+
+  /// Capteur `CAM` représentant la caméra principale (`main == true`), s'il est
+  /// remonté par la version d'openqiarad connectée.
+  Sensor? get mainCameraSensor =>
+      sensors.where((s) => s.isMainCamera).firstOrNull;
+
+  /// Nom affiché de la caméra principale (libellé configuré sur le capteur
+  /// `main: true`, sinon « Caméra principale »).
+  String get primaryCameraLabel =>
+      mainCameraSensor?.label ?? 'Caméra principale';
+
+  /// Liste des caméras secondaires satellites (`type == "CAM"` et `main != true`).
+  List<Sensor> get secondaryCameraSensors =>
+      sensors.where((s) => s.isSecondaryCamera).toList();
+
+  /// Capteurs hors caméra principale (utilisé pour éviter le doublon lorsque
+  /// l'API remonte la caméra principale dans `/api/v1/sensors` avec `main: true`).
+  List<Sensor> get nonMainSensors =>
+      sensors.where((s) => !s.isMainCamera).toList();
 
   String? get effectiveStreamUrl => resolvedBaseUrl != null
       ? '$resolvedBaseUrl/stream/720p/HLS_TEST.m3u8'
@@ -475,6 +496,7 @@ class OpenQiaraState {
     bool? webUiEnabled,
     bool? homeKitEnabled,
     bool? cameraUpsideDown,
+    String? cameraBitrate,
     bool? commandInProgress,
     String? lastMessage,
   }) {
@@ -490,6 +512,7 @@ class OpenQiaraState {
       webUiEnabled: webUiEnabled ?? this.webUiEnabled,
       homeKitEnabled: homeKitEnabled ?? this.homeKitEnabled,
       cameraUpsideDown: cameraUpsideDown ?? this.cameraUpsideDown,
+      cameraBitrate: cameraBitrate ?? this.cameraBitrate,
       commandInProgress: commandInProgress ?? this.commandInProgress,
       lastMessage: lastMessage ?? this.lastMessage,
     );
@@ -619,8 +642,12 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
       lastMessage: 'Connexion à $resolvedUrl...',
     );
 
+    // Première requête séquentielle : openqiarad vérifie un mot de passe non encore
+    // mis en cache une seule fois (~1 s) ; les appels suivants en parallèle sont instantanés.
+    await refreshStatus();
+    if (gen != _sessionGen || _isBackgrounded) return;
+
     await Future.wait([
-      refreshStatus(),
       refreshAlarm(silent: _lastAlarmBaseline == null),
       refreshSensors(),
       refreshAlarmConfig(),
@@ -718,6 +745,19 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
     }
   }
 
+  CameraSensorState _syncMainCameraState(
+    CameraSensorState current,
+    List<Sensor> sensors,
+  ) {
+    final mainCam = sensors.where((s) => s.isMainCamera).firstOrNull;
+    if (mainCam == null) return current;
+    final hasDetection = mainCam.human != null || mainCam.pet != null;
+    return current.copyWith(
+      motion: hasDetection ? mainCam.isCameraAlertState : current.motion,
+      shutterOpen: mainCam.shutterOpen ?? current.shutterOpen,
+    );
+  }
+
   void _upsertSensor(Map<String, dynamic> patch) {
     final id = patch['id'];
     final nextList = [...state.sensors];
@@ -727,7 +767,10 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
     } else {
       nextList.add(Sensor.fromJson(patch));
     }
-    state = state.copyWith(sensors: nextList);
+    state = state.copyWith(
+      sensors: nextList,
+      camera: _syncMainCameraState(state.camera, nextList),
+    );
   }
 
   void _scheduleReconnect(int gen, String reason) {
@@ -836,17 +879,24 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
     if (_client == null) return;
     try {
       final list = await _client!.fetchSensors();
-      state = state.copyWith(sensors: list);
+      state = state.copyWith(
+        sensors: list,
+        camera: _syncMainCameraState(state.camera, list),
+      );
     } on DioException catch (e) {
       state = state.copyWith(lastMessage: OpenQiaraClient.formatDioError(e));
     }
   }
+
+  static bool _sameDetectList(List<String> a, List<String> b) =>
+      a.length == b.length && a.toSet().containsAll(b);
 
   Future<void> updateSensor(
     dynamic sensorId, {
     String? label,
     bool? nightAllowed,
     bool? instant,
+    List<String>? detect,
     Duration? receiveTimeout,
   }) async {
     if (_client == null) {
@@ -858,6 +908,7 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
         label: label,
         nightAllowed: nightAllowed,
         instant: instant,
+        detect: detect,
         receiveTimeout: receiveTimeout ?? const Duration(seconds: 30),
       );
     } on DioException catch (e) {
@@ -867,12 +918,16 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
       // réel sur GET /api/v1/sensors avant de signaler une erreur.
       try {
         final fresh = await _client!.fetchSensors();
-        state = state.copyWith(sensors: fresh);
+        state = state.copyWith(
+          sensors: fresh,
+          camera: _syncMainCameraState(state.camera, fresh),
+        );
         final updated = fresh.where((s) => s.id == sensorId).firstOrNull;
         final applied = updated != null &&
             (label == null || updated.label == label) &&
             (nightAllowed == null || updated.nightAllowed == nightAllowed) &&
-            (instant == null || updated.instant == instant);
+            (instant == null || updated.instant == instant) &&
+            (detect == null || _sameDetectList(updated.detect, detect));
         if (applied) return;
       } catch (_) {
         // Si la vérification échoue, on remonte le timeout initial.
@@ -883,12 +938,16 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
       if (label != null) 'label': label,
       if (nightAllowed != null) 'night_allowed': nightAllowed,
       if (instant != null) 'instant': instant,
+      if (detect != null) 'detect': detect,
     };
     if (patch.isNotEmpty) {
       final nextList = state.sensors
           .map((s) => s.id == sensorId ? s.mergeJson(patch) : s)
           .toList();
-      state = state.copyWith(sensors: nextList);
+      state = state.copyWith(
+        sensors: nextList,
+        camera: _syncMainCameraState(state.camera, nextList),
+      );
     }
   }
 
@@ -995,8 +1054,22 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
   Future<void> refreshCameraConfig() async {
     if (_client == null) return;
     try {
-      final upsideDown = await _client!.fetchCameraUpsideDown();
-      state = state.copyWith(cameraUpsideDown: upsideDown);
+      final cfg = await _client!.fetchCameraConfig();
+      final bitrate = cfg['bitrate']?.toString().trim();
+      var effectiveBitrate = (bitrate != null && bitrate.isNotEmpty)
+          ? bitrate
+          : state.cameraBitrate;
+      // L'application force toujours le débit vidéo à 'normal' (1 Mbit/s).
+      if (bitrate != null && bitrate.isNotEmpty && bitrate != 'normal') {
+        try {
+          final res = await _client!.setCameraBitrate('normal');
+          effectiveBitrate = res.bitrate;
+        } catch (_) {}
+      }
+      state = state.copyWith(
+        cameraUpsideDown: cfg['upside_down'] == true,
+        cameraBitrate: effectiveBitrate,
+      );
     } on DioException catch (e) {
       state = state.copyWith(lastMessage: OpenQiaraClient.formatDioError(e));
     }
@@ -1129,9 +1202,17 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
     if (_client == null) return;
     try {
       final cfg = await _client!.fetchAlarmConfig();
+      final mergedCfg = Map<String, dynamic>.from(cfg);
+      // L'alarme est toujours forcée en mode shutter_follows = 'all'.
+      if (cfg['shutter_follows'] != 'all') {
+        try {
+          await _client!.setShutterFollows('all');
+          mergedCfg['shutter_follows'] = 'all';
+        } catch (_) {}
+      }
       state = state.copyWith(
-        camera: _mergeCameraJson(state.camera, cfg),
-        sirenConfig: _mergeSirenConfigJson(state.sirenConfig, cfg),
+        camera: _mergeCameraJson(state.camera, mergedCfg),
+        sirenConfig: _mergeSirenConfigJson(state.sirenConfig, mergedCfg),
       );
     } on DioException catch (e) {
       state = state.copyWith(lastMessage: OpenQiaraClient.formatDioError(e));
@@ -1203,47 +1284,17 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
     }
   }
 
+  /// Met à jour `night_allowed` du capteur caméra principale sans modifier
+  /// `shutter_follows` (toujours conservé à `all`).
   Future<void> setCameraNightAllowed(bool allowed) async {
     if (_client == null) {
       throw StateError('Serveur OpenQiara non configuré.');
     }
-    final mode = allowed ? 'away' : 'all';
-    await _client!.setShutterFollows(mode);
-    state = state.copyWith(
-      camera: state.camera.copyWith(
-        shutterFollows: mode,
-        rememberedNightAllowed: allowed,
-      ),
-    );
-  }
-
-  Future<void> setCameraManualShutter(bool manual) async {
-    if (_client == null) {
-      throw StateError('Serveur OpenQiara non configuré.');
+    final mainCam = state.mainCameraSensor;
+    if (mainCam == null) {
+      throw StateError('Caméra principale introuvable dans les capteurs.');
     }
-    if (manual) {
-      final remembered = state.camera.shutterFollows == 'away' ||
-              state.camera.shutterFollows == 'all'
-          ? state.camera.nightAllowed
-          : (state.camera.rememberedNightAllowed ?? true);
-      await _client!.setShutterFollows('none');
-      state = state.copyWith(
-        camera: state.camera.copyWith(
-          shutterFollows: 'none',
-          rememberedNightAllowed: remembered,
-        ),
-      );
-    } else {
-      final nightAllowed = state.camera.nightAllowed;
-      final mode = nightAllowed ? 'away' : 'all';
-      await _client!.setShutterFollows(mode);
-      state = state.copyWith(
-        camera: state.camera.copyWith(
-          shutterFollows: mode,
-          rememberedNightAllowed: nightAllowed,
-        ),
-      );
-    }
+    await updateSensor(mainCam.id, nightAllowed: allowed);
   }
 
   Future<String?> startCameraStream() async {

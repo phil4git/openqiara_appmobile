@@ -1,5 +1,68 @@
 import 'package:material_ui/material_ui.dart';
 import '../../models/app_settings.dart';
+import '../../models/openqiara_models.dart';
+
+/// Mesures environnementales d'une pièce :
+/// - [air] provient de la première caméra affichée dans la pièce ([hasCamera]) ;
+/// - [temperature] provient du premier capteur de la pièce qui remonte une
+///   température (caméra ou capteur radio PIR/DWS/SRN/KPD).
+class RoomCameraEnvironment {
+  final bool hasCamera;
+  final int? temperature;
+  final CameraAirQuality? air;
+
+  const RoomCameraEnvironment({
+    this.hasCamera = true,
+    this.temperature,
+    this.air,
+  });
+
+  bool get showTemperature => temperature != null;
+  bool get showAir => hasCamera;
+}
+
+/// Retourne les mesures environnementales d'une pièce à partir de
+/// [orderedSensorKeys] (ordre d'affichage des capteurs de la pièce) :
+/// - Qualité de l'air / Particules : issues de la première caméra présente ;
+/// - Température : issue du premier capteur (caméra ou capteur radio) qui
+///   remonte une température.
+/// Retourne `null` si aucune caméra ET aucun capteur remontant la température
+/// ne sont associés à la pièce.
+RoomCameraEnvironment? resolveFirstRoomCameraEnvironment(
+  List<String> orderedSensorKeys, {
+  required Sensor? mainCamera,
+  required Map<String, Sensor> sensorByKey,
+}) {
+  bool hasCamera = false;
+  CameraAirQuality? firstCameraAir;
+  int? firstTemperature;
+
+  for (final key in orderedSensorKeys) {
+    final Sensor? sensor = key == RoomGroup.primaryCameraSensorKey
+        ? mainCamera
+        : sensorByKey[key];
+    final isCamera = key == RoomGroup.primaryCameraSensorKey ||
+        (sensor != null && sensor.isCamera);
+
+    if (isCamera && !hasCamera) {
+      hasCamera = true;
+      firstCameraAir = sensor?.air;
+    }
+    if (firstTemperature == null && sensor?.temperature != null) {
+      firstTemperature = sensor!.temperature;
+    }
+  }
+
+  if (!hasCamera && firstTemperature == null) {
+    return null;
+  }
+
+  return RoomCameraEnvironment(
+    hasCamera: hasCamera,
+    temperature: firstTemperature,
+    air: firstCameraAir,
+  );
+}
 
 /// Actions du sous-menu du bouton « Ajouter » dans l'onglet Accueil.
 enum HomeAddMenuAction {
@@ -416,26 +479,47 @@ class _RoomSensorsDialogState extends State<_RoomSensorsDialog> {
 class RoomGroupSection extends StatelessWidget {
   final RoomGroup room;
   final bool readOnly;
+  final bool expanded;
+  final VoidCallback? onToggleExpand;
   final bool canMoveUp;
   final bool canMoveDown;
   final VoidCallback? onMoveUp;
   final VoidCallback? onMoveDown;
   final VoidCallback? onEditSensors;
   final VoidCallback? onDelete;
+  final RoomCameraEnvironment? cameraEnvironment;
   final List<Widget> children;
 
   const RoomGroupSection({
     super.key,
     required this.room,
     this.readOnly = false,
+    this.expanded = true,
+    this.onToggleExpand,
     this.canMoveUp = false,
     this.canMoveDown = false,
     this.onMoveUp,
     this.onMoveDown,
     this.onEditSensors,
     this.onDelete,
+    this.cameraEnvironment,
     required this.children,
   });
+
+  Color _airQualityColor(String? quality, ColorScheme scheme) {
+    switch (quality?.toLowerCase()) {
+      case 'excellent':
+      case 'good':
+        return Colors.green;
+      case 'moderate':
+        return Colors.orange;
+      case 'poor':
+      case 'unhealthy':
+        return scheme.error;
+      default:
+        return scheme.onSurfaceVariant;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -447,6 +531,8 @@ class RoomGroupSection extends StatelessWidget {
     final bgColor = isDark
         ? const Color(0xFF141822)
         : scheme.surfaceContainerLowest;
+
+    final effectiveEnvironment = readOnly ? null : cameraEnvironment;
 
     return Container(
       key: ValueKey('room_group_${room.id}'),
@@ -460,90 +546,259 @@ class RoomGroupSection extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  room.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
+          InkWell(
+            key: ValueKey('room_header_${room.id}'),
+            onTap: onToggleExpand,
+            borderRadius: BorderRadius.circular(8),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      room.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
                   ),
-                ),
+                  if (!readOnly) ...[
+                    IconButton(
+                      key: ValueKey('room_up_${room.id}'),
+                      tooltip: 'Monter la pièce',
+                      icon: const Icon(Icons.arrow_upward, size: 16),
+                      style: IconButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        minimumSize: const Size(26, 26),
+                        padding: EdgeInsets.zero,
+                      ),
+                      constraints:
+                          const BoxConstraints(minWidth: 26, minHeight: 26),
+                      onPressed: canMoveUp ? onMoveUp : null,
+                    ),
+                    IconButton(
+                      key: ValueKey('room_down_${room.id}'),
+                      tooltip: 'Descendre la pièce',
+                      icon: const Icon(Icons.arrow_downward, size: 16),
+                      style: IconButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        minimumSize: const Size(26, 26),
+                        padding: EdgeInsets.zero,
+                      ),
+                      constraints:
+                          const BoxConstraints(minWidth: 26, minHeight: 26),
+                      onPressed: canMoveDown ? onMoveDown : null,
+                    ),
+                    TextButton(
+                      key: ValueKey('room_sensors_${room.id}'),
+                      onPressed: onEditSensors,
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 5),
+                        minimumSize: const Size(0, 30),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        textStyle: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      child: const Text('Capteurs'),
+                    ),
+                    TextButton(
+                      key: ValueKey('room_delete_${room.id}'),
+                      onPressed: onDelete,
+                      style: TextButton.styleFrom(
+                        foregroundColor: scheme.error,
+                        padding: const EdgeInsets.symmetric(horizontal: 5),
+                        minimumSize: const Size(0, 30),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        textStyle: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      child: const Text('Supprimer'),
+                    ),
+                  ],
+                  if (onToggleExpand != null) ...[
+                    const SizedBox(width: 2),
+                    Icon(
+                      expanded
+                          ? Icons.keyboard_arrow_up
+                          : Icons.keyboard_arrow_down,
+                      size: 18,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ],
+                ],
               ),
-              if (!readOnly) ...[
-                IconButton(
-                  key: ValueKey('room_up_${room.id}'),
-                  tooltip: 'Monter la pièce',
-                  icon: const Icon(Icons.arrow_upward, size: 16),
-                  style: IconButton.styleFrom(
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: const Size(26, 26),
-                    padding: EdgeInsets.zero,
-                  ),
-                  constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
-                  onPressed: canMoveUp ? onMoveUp : null,
-                ),
-                IconButton(
-                  key: ValueKey('room_down_${room.id}'),
-                  tooltip: 'Descendre la pièce',
-                  icon: const Icon(Icons.arrow_downward, size: 16),
-                  style: IconButton.styleFrom(
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: const Size(26, 26),
-                    padding: EdgeInsets.zero,
-                  ),
-                  constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
-                  onPressed: canMoveDown ? onMoveDown : null,
-                ),
-                TextButton(
-                  key: ValueKey('room_sensors_${room.id}'),
-                  onPressed: onEditSensors,
-                  style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 5),
-                    minimumSize: const Size(0, 30),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    textStyle: const TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  child: const Text('Capteurs'),
-                ),
-                TextButton(
-                  key: ValueKey('room_delete_${room.id}'),
-                  onPressed: onDelete,
-                  style: TextButton.styleFrom(
-                    foregroundColor: scheme.error,
-                    padding: const EdgeInsets.symmetric(horizontal: 5),
-                    minimumSize: const Size(0, 30),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    textStyle: const TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  child: const Text('Supprimer'),
-                ),
-              ],
-            ],
+            ),
           ),
-          const SizedBox(height: 6),
-          if (children.isEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(2, 2, 2, 6),
-              child: Text(
-                'Aucun capteur associé à cette pièce.',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                  fontStyle: FontStyle.italic,
+          if (expanded) ...[
+            const SizedBox(height: 6),
+            if (effectiveEnvironment != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: RoomEnvironmentCard(
+                  key: ValueKey('room_env_${room.id}'),
+                  environment: effectiveEnvironment,
+                  backgroundColor: bgColor,
+                  airColor: _airQualityColor(
+                    effectiveEnvironment.air?.quality,
+                    scheme,
+                  ),
                 ),
               ),
-            )
-          else
-            ...children,
+            if (children.isEmpty && effectiveEnvironment == null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(2, 2, 2, 6),
+                child: Text(
+                  'Aucun capteur associé à cette pièce.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                    fontStyle: FontStyle.italic,
+                  ),
+                ),
+              )
+            else
+              ...children,
+          ],
         ],
+      ),
+    );
+  }
+}
+
+/// Tuile environnementale au format d'une tuile capteur, affichée en premier
+/// dans une tuile pièce lorsqu'au moins une caméra y est associée.
+class RoomEnvironmentCard extends StatelessWidget {
+  final RoomCameraEnvironment environment;
+  final Color airColor;
+  final Color? backgroundColor;
+
+  const RoomEnvironmentCard({
+    super.key,
+    required this.environment,
+    required this.airColor,
+    this.backgroundColor,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final cardBg = backgroundColor ??
+        (isDark ? const Color(0xFF141822) : scheme.surfaceContainerLowest);
+    final iconBoxBg =
+        isDark ? const Color(0xFF12151E) : scheme.surfaceContainerHighest;
+    final pillBg =
+        isDark ? const Color(0xFF10131C) : scheme.surfaceContainerHighest;
+
+    final tempText = environment.temperature != null
+        ? '${environment.temperature} °C'
+        : '—';
+    final airText =
+        environment.air != null ? environment.air!.qualityLabel : '—';
+
+    Widget buildValuePill(String value, {Color? color}) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: pillBg,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Text(
+          value,
+          style: theme.textTheme.labelSmall?.copyWith(
+            fontWeight: FontWeight.w700,
+            color: color ?? scheme.onSurface,
+          ),
+        ),
+      );
+    }
+
+    final labelStyle = theme.textTheme.bodySmall?.copyWith(
+      fontWeight: FontWeight.w600,
+      color: scheme.onSurfaceVariant,
+    );
+
+    final showBoth = environment.showTemperature && environment.showAir;
+
+    return Card(
+      color: cardBg,
+      surfaceTintColor: Colors.transparent,
+      margin: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Container(
+              width: 42,
+              height: 42,
+              decoration: BoxDecoration(
+                color: iconBoxBg,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: const Icon(
+                Icons.eco_outlined,
+                size: 22,
+                color: Colors.green,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  return FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        minWidth: constraints.maxWidth,
+                      ),
+                      child: Row(
+                        mainAxisAlignment: showBoth
+                            ? MainAxisAlignment.spaceEvenly
+                            : MainAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (environment.showTemperature)
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text('Température', style: labelStyle),
+                                const SizedBox(width: 6),
+                                buildValuePill(tempText),
+                              ],
+                            ),
+                          if (showBoth) const SizedBox(width: 12),
+                          if (environment.showAir)
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text('Qualité de l\'air', style: labelStyle),
+                                const SizedBox(width: 6),
+                                buildValuePill(
+                                  airText,
+                                  color: environment.air != null
+                                      ? airColor
+                                      : null,
+                                ),
+                              ],
+                            ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

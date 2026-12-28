@@ -1,4 +1,4 @@
-package com.example.openqiara_app
+package fr.test.openqiara.app
 
 import android.content.Intent
 import android.os.Build

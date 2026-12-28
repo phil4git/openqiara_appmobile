@@ -44,9 +44,18 @@ class OpenQiaraClient {
     return 'http://$trimmed';
   }
 
-  /// GET /api/v1/status : vérifie la connectivité et lit l'état du serveur openqiarad
-  Future<ServerStatus> fetchStatus() async {
-    final res = await _dio.get('/api/v1/status');
+  /// GET /api/v1/status : vérifie la connectivité et lit l'état du serveur openqiarad.
+  /// Lorsque un mot de passe est fourni, utilise un receiveTimeout de 35 s pour
+  /// absorber l'éventuel ralentissement anti-bruteforce (1 s → 30 s) côté serveur.
+  Future<ServerStatus> fetchStatus({Duration? receiveTimeout}) async {
+    final effectiveTimeout = receiveTimeout ??
+        (adminPassword.isNotEmpty
+            ? const Duration(seconds: 35)
+            : const Duration(seconds: 10));
+    final res = await _dio.get(
+      '/api/v1/status',
+      options: Options(receiveTimeout: effectiveTimeout),
+    );
     if (res.data is! Map) {
       throw const FormatException('Réponse /api/v1/status invalide.');
     }
@@ -68,7 +77,7 @@ class OpenQiaraClient {
         .toList();
   }
 
-  /// PUT /api/v1/sensors/{id} : met à jour label, night_allowed et/ou instant.
+  /// PUT /api/v1/sensors/{id} : met à jour label, night_allowed, instant et/ou detect (CAM).
   /// Utilise un délai de réception étendu (30 s par défaut) car la synchronisation
   /// côté centrale/caméra satellite (radio, HomeKit, flash) peut dépasser 10 s.
   Future<void> updateSensor(
@@ -76,12 +85,14 @@ class OpenQiaraClient {
     String? label,
     bool? nightAllowed,
     bool? instant,
+    List<String>? detect,
     Duration receiveTimeout = const Duration(seconds: 30),
   }) async {
     final body = <String, dynamic>{
       if (label != null) 'label': label,
       if (nightAllowed != null) 'night_allowed': nightAllowed,
       if (instant != null) 'instant': instant,
+      if (detect != null) 'detect': detect,
     };
     if (body.isEmpty) return;
     await _dio.put(
@@ -222,13 +233,19 @@ class OpenQiaraClient {
     await _dio.put('/api/v1/config/homekit', data: payload);
   }
 
-  /// GET /api/v1/config/camera : lit l'orientation de la caméra (`upside_down`)
-  Future<bool> fetchCameraUpsideDown() async {
+  /// GET /api/v1/config/camera : lit tous les réglages image (`upside_down`, `bitrate`, ...)
+  Future<Map<String, dynamic>> fetchCameraConfig() async {
     final res = await _dio.get('/api/v1/config/camera');
     if (res.data is Map) {
-      return (res.data as Map)['upside_down'] == true;
+      return Map<String, dynamic>.from(res.data as Map);
     }
-    return false;
+    return {};
+  }
+
+  /// GET /api/v1/config/camera : lit l'orientation de la caméra (`upside_down`)
+  Future<bool> fetchCameraUpsideDown() async {
+    final cfg = await fetchCameraConfig();
+    return cfg['upside_down'] == true;
   }
 
   /// PUT /api/v1/config/camera : retourne l'image de 180° sur tous les flux
@@ -241,6 +258,26 @@ class OpenQiaraClient {
       return (res.data as Map)['upside_down'] as bool;
     }
     return upsideDown;
+  }
+
+  /// PUT /api/v1/config/camera : règle le débit vidéo (`normal` = 1 Mbit/s, `high` = 4 Mbit/s).
+  /// Retourne le débit appliqué et `rebootRequired` (pris en compte au prochain démarrage).
+  Future<({String bitrate, bool rebootRequired})> setCameraBitrate(
+    String bitrate,
+  ) async {
+    final res = await _dio.put(
+      '/api/v1/config/camera',
+      data: {'bitrate': bitrate},
+    );
+    if (res.data is Map) {
+      final map = res.data as Map;
+      final actual = map['bitrate']?.toString().trim();
+      return (
+        bitrate: (actual != null && actual.isNotEmpty) ? actual : bitrate,
+        rebootRequired: map['reboot_required'] == true,
+      );
+    }
+    return (bitrate: bitrate, rebootRequired: true);
   }
 
   /// GET /api/v1/config/admin : indique si un mot de passe admin est défini sur la caméra

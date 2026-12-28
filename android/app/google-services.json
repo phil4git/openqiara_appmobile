@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "833102442682",
+    "project_id": "openqiara-push",
+    "storage_bucket": "openqiara-push.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:833102442682:android:3f55fa738bc40109729283",
+        "android_client_info": {
+          "package_name": "fr.test.openqiara.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBe1Ca41J5e84vxE6FC706x3tVu5ZJu1-A"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

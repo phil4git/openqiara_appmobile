@@ -84,12 +84,105 @@ class AlarmStatus {
   }
 }
 
+/// Dernier relevé du capteur d'air d'une caméra OpenQiara (`air`, toutes les 5 min).
+class CameraAirQuality {
+  final String quality;
+  final int eco2;
+  final int tvoc;
+
+  const CameraAirQuality({
+    required this.quality,
+    required this.eco2,
+    required this.tvoc,
+  });
+
+  static CameraAirQuality? fromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final map = Map<String, dynamic>.from(raw);
+    final quality = map['quality']?.toString().trim() ?? '';
+    final eco2 = (map['eco2'] as num?)?.toInt();
+    final tvoc = (map['tvoc'] as num?)?.toInt();
+    if (quality.isEmpty || eco2 == null || tvoc == null) return null;
+    return CameraAirQuality(quality: quality, eco2: eco2, tvoc: tvoc);
+  }
+
+  String get qualityLabel {
+    switch (quality.toLowerCase()) {
+      case 'excellent':
+        return 'Excellente';
+      case 'good':
+        return 'Bonne';
+      case 'moderate':
+        return 'Modérée';
+      case 'poor':
+        return 'Médiocre';
+      case 'unhealthy':
+        return 'Mauvaise';
+      default:
+        return quality;
+    }
+  }
+}
+
+/// État de santé matériel d'une caméra OpenQiara (`health`, lu toutes les 5 min).
+class CameraHealth {
+  final int? cpuTemp;
+  final int? memoryMb;
+  final int? dataUsed;
+  final int? mediaUsed;
+  final String? bootedAt;
+
+  const CameraHealth({
+    this.cpuTemp,
+    this.memoryMb,
+    this.dataUsed,
+    this.mediaUsed,
+    this.bootedAt,
+  });
+
+  static CameraHealth? fromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final map = Map<String, dynamic>.from(raw);
+    final cpuTemp = (map['cpu_temp'] as num?)?.toInt();
+    final memoryMb = (map['memory_mb'] as num?)?.toInt();
+    final dataUsed = (map['data_used'] as num?)?.toInt();
+    final mediaUsed = (map['media_used'] as num?)?.toInt();
+    final bootedAt = map['booted_at']?.toString().trim();
+    if (cpuTemp == null &&
+        memoryMb == null &&
+        dataUsed == null &&
+        mediaUsed == null &&
+        (bootedAt == null || bootedAt.isEmpty)) {
+      return null;
+    }
+    return CameraHealth(
+      cpuTemp: cpuTemp,
+      memoryMb: memoryMb,
+      dataUsed: dataUsed,
+      mediaUsed: mediaUsed,
+      bootedAt: (bootedAt != null && bootedAt.isNotEmpty) ? bootedAt : null,
+    );
+  }
+
+  String get summaryLabel {
+    final parts = <String>[
+      if (cpuTemp != null) 'CPU $cpuTemp °C',
+      if (memoryMb != null) 'RAM $memoryMb Mo',
+      if (dataUsed != null) '/data $dataUsed %',
+      if (mediaUsed != null) '/media $mediaUsed %',
+    ];
+    return parts.join(' · ');
+  }
+}
+
 class Sensor {
   final dynamic id;
   final String type;
   final String label;
   final bool nightAllowed;
   final bool instant;
+  final bool isMain;
+  final List<String> detect;
   final int? battery;
   final bool? batteryLow;
   final bool? reachable;
@@ -100,6 +193,8 @@ class Sensor {
   final bool? shutterOpen;
   final bool? human;
   final bool? pet;
+  final CameraAirQuality? air;
+  final CameraHealth? health;
   final String? host;
   final String? version;
   final int? temperature;
@@ -112,6 +207,8 @@ class Sensor {
     required this.label,
     required this.nightAllowed,
     required this.instant,
+    this.isMain = false,
+    this.detect = const [],
     this.battery,
     this.batteryLow,
     this.reachable,
@@ -122,6 +219,8 @@ class Sensor {
     this.shutterOpen,
     this.human,
     this.pet,
+    this.air,
+    this.health,
     this.host,
     this.version,
     this.temperature,
@@ -131,9 +230,20 @@ class Sensor {
 
   factory Sensor.fromJson(Map<String, dynamic> json) {
     final type = json['type']?.toString() ?? '';
+    final isMain = json['main'] == true;
     final defaultLabel = type.toUpperCase() == 'CAM'
-        ? 'Caméra ${json['id'] ?? '?'}'
+        ? (isMain ? 'Caméra principale' : 'Caméra ${json['id'] ?? '?'}')
         : 'Capteur ${json['id'] ?? '?'}';
+    final rawDetect = json['detect'];
+    final detect = <String>[];
+    if (rawDetect is List) {
+      for (final item in rawDetect) {
+        final v = item?.toString().trim().toLowerCase() ?? '';
+        if ((v == 'human' || v == 'pet') && !detect.contains(v)) {
+          detect.add(v);
+        }
+      }
+    }
     return Sensor(
       id: json['id'],
       type: type,
@@ -142,6 +252,8 @@ class Sensor {
           : defaultLabel,
       nightAllowed: json['night_allowed'] == true,
       instant: json['instant'] == true,
+      isMain: isMain,
+      detect: List<String>.unmodifiable(detect),
       battery: (json['battery'] as num?)?.toInt(),
       batteryLow:
           json['battery_low'] is bool ? json['battery_low'] as bool : null,
@@ -154,6 +266,8 @@ class Sensor {
           json['shutter_open'] is bool ? json['shutter_open'] as bool : null,
       human: json['human'] is bool ? json['human'] as bool : null,
       pet: json['pet'] is bool ? json['pet'] as bool : null,
+      air: CameraAirQuality.fromJson(json['air']),
+      health: CameraHealth.fromJson(json['health']),
       host: json['host']?.toString().trim().isNotEmpty == true
           ? json['host'].toString().trim()
           : null,
@@ -166,8 +280,20 @@ class Sensor {
     );
   }
 
-  /// Indique s'il s'agit d'une caméra secondaire appairée (`type == "CAM"`).
+  /// Indique s'il s'agit d'une caméra (`type == "CAM"`, principale ou secondaire).
   bool get isCamera => type.toUpperCase() == 'CAM';
+
+  /// Indique s'il s'agit de la caméra principale (`type == "CAM"` et `main == true`).
+  bool get isMainCamera => isCamera && isMain;
+
+  /// Indique s'il s'agit d'une caméra secondaire satellite (`type == "CAM"` et `!main`).
+  bool get isSecondaryCamera => isCamera && !isMain;
+
+  /// Indique si la détection de personne déclenche l'alarme autonome.
+  bool get detectHuman => detect.contains('human');
+
+  /// Indique si la détection d'animal déclenche l'alarme autonome.
+  bool get detectPet => detect.contains('pet');
 
   /// Clé stable pour indexer un capteur dans les maps d'état local.
   String get sensorKey => id.toString();
@@ -229,7 +355,7 @@ class Sensor {
       case 'KPD':
         return 'Clavier';
       case 'CAM':
-        return 'Caméra secondaire';
+        return isMain ? 'Caméra principale' : 'Caméra secondaire';
       default:
         return type.isNotEmpty ? type : 'Capteur';
     }

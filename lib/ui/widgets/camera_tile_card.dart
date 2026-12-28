@@ -46,7 +46,7 @@ class CameraTileCard extends StatelessWidget {
     required this.activeVideoController,
     this.isPlaying = false,
     this.isLoadingStream = false,
-    this.countdownSeconds = 6,
+    this.countdownSeconds = 3,
     required this.actionInProgress,
     this.upsideDown = false,
     this.upsideDownBusy = false,

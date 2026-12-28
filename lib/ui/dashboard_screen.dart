@@ -40,10 +40,13 @@ class DashboardScreen extends ConsumerStatefulWidget {
 class _DashboardScreenState extends ConsumerState<DashboardScreen>
     with WidgetsBindingObserver {
   static const String _primaryCameraKey = '__primary__';
+  static const String _unassignedRoomId = '__unassigned__';
 
   late final Player _player;
   late final VideoController _videoController;
   int _selectedTab = 0;
+  String? _expandedRoomId;
+  bool _allRoomsCollapsed = false;
   String? _expandedCameraId = _primaryCameraKey;
   String _activeVideoCameraId = _primaryCameraKey;
   String? _playingCameraId;
@@ -52,7 +55,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
   final List<StreamSubscription<dynamic>> _playerSubs = [];
   final Map<String, bool> _secondaryReachable = {};
   final Map<String, bool> _secondaryUpsideDown = {};
-  final Map<String, bool> _secondaryManualShutter = {};
   final Set<String> _upsideDownBusyIds = {};
   Timer? _dynamicPublicIpTimer;
   bool _dynamicPublicIpCheckInProgress = false;
@@ -98,7 +100,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
   }
 
   List<Sensor> _secondaryCameraSensors(List<Sensor> sensors) =>
-      sensors.where((s) => s.isCamera).toList();
+      sensors.where((s) => s.isSecondaryCamera).toList();
 
   void _maybeLaunchAssociationOnStartup(AppSettings settings) {
     if (_startupAssociationChecked) return;
@@ -404,29 +406,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
         .updateSensor(cam.id, nightAllowed: allowed);
   }
 
-  Future<void> _toggleSecondaryManualShutter(Sensor cam, bool manual) async {
-    if (mounted) {
-      setState(() => _secondaryManualShutter[cam.sensorKey] = manual);
-    }
-  }
-
-  Future<void> _setSecondarySensorShutter(
-    Sensor cam, {
-    required bool open,
-  }) async {
-    final ok = await ref
-        .read(openQiaraProvider.notifier)
-        .setShutter(open: open, sensorId: cam.id);
-    if (!ok) {
-      throw StateError(
-        ref.read(openQiaraProvider).lastMessage ??
-            (open
-                ? 'Échec d\'ouverture du cache objectif.'
-                : 'Échec de fermeture du cache objectif.'),
-      );
-    }
-  }
-
   Future<void> _deleteSecondarySensor(Sensor cam) async {
     final key = cam.sensorKey;
     if (_activeVideoCameraId == key ||
@@ -449,7 +428,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     }
     _secondaryReachable.remove(key);
     _secondaryUpsideDown.remove(key);
-    _secondaryManualShutter.remove(key);
     _upsideDownBusyIds.remove(key);
     await ref.read(openQiaraProvider.notifier).deleteSensor(cam.id);
   }
@@ -844,9 +822,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     if (name == null || name.isEmpty || !mounted) return;
     final created = await ref.read(settingsProvider.notifier).addRoom(name);
     if (!mounted) return;
+    setState(() {
+      _expandedRoomId = created.id;
+      _allRoomsCollapsed = false;
+    });
 
     final allRooms = ref.read(settingsProvider).valueOrNull?.rooms ?? const [];
-    final sensors = ref.read(openQiaraProvider).sensors;
+    final sensors = ref.read(openQiaraProvider).nonMainSensors;
     await _editRoomSensors(
       created,
       allRooms,
@@ -874,10 +856,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
       return null;
     }
 
+    final primaryLabel = ref.read(openQiaraProvider).primaryCameraLabel;
     final options = <RoomSensorOption>[
       RoomSensorOption(
         key: RoomGroup.primaryCameraSensorKey,
-        label: 'Caméra principale',
+        label: primaryLabel,
         typeLabel: 'Caméra principale',
         otherRoomName: otherRoomNameFor(RoomGroup.primaryCameraSensorKey),
       ),
@@ -926,41 +909,55 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     await ref.read(settingsProvider.notifier).moveRoom(room.id, delta: delta);
   }
 
+  void _toggleRoomExpanded(String roomId, String? currentExpandedId) {
+    setState(() {
+      if (currentExpandedId == roomId) {
+        _expandedRoomId = null;
+        _allRoomsCollapsed = true;
+      } else {
+        _expandedRoomId = roomId;
+        _allRoomsCollapsed = false;
+      }
+    });
+  }
+
   Widget _buildPrimaryCameraSensorTile(
     OpenQiaraState appState,
     OpenQiaraNotifier notifier,
     bool isConfigured,
   ) {
+    final mainCam = appState.mainCameraSensor;
+    final localIp = ref.watch(
+      settingsProvider.select((async) => async.valueOrNull?.knownLocalCameraIp),
+    );
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: CameraSensorCard(
+        title: appState.primaryCameraLabel,
+        subtitle: 'Caméra principale',
         camera: appState.camera,
-        onToggleNightAllowed:
-            !isConfigured ? null : notifier.setCameraNightAllowed,
-        onToggleManualShutter:
-            !isConfigured ? null : notifier.setCameraManualShutter,
-        onOpenShutter: !isConfigured
+        detectionLabel: mainCam?.cameraDetectionLabel,
+        isAlert: mainCam?.isCameraAlertState,
+        reachable: mainCam?.reachable,
+        air: mainCam?.air,
+        health: mainCam?.health,
+        version: appState.status?.version,
+        host: (localIp != null && localIp.isNotEmpty) ? localIp : null,
+        detect: mainCam?.detect ?? const [],
+        nightAllowed: mainCam?.nightAllowed ?? false,
+        instant: mainCam?.instant,
+        onUpdateDetect: (!isConfigured || mainCam == null)
             ? null
-            : () async {
-                final ok = await notifier.setShutter(open: true);
-                if (!ok) {
-                  throw StateError(
-                    ref.read(openQiaraProvider).lastMessage ??
-                        'Échec d\'ouverture du cache objectif.',
-                  );
-                }
-              },
-        onCloseShutter: !isConfigured
+            : (next) => notifier.updateSensor(mainCam.id, detect: next),
+        onToggleInstant: (!isConfigured || mainCam == null)
             ? null
-            : () async {
-                final ok = await notifier.setShutter(open: false);
-                if (!ok) {
-                  throw StateError(
-                    ref.read(openQiaraProvider).lastMessage ??
-                        'Échec de fermeture du cache objectif.',
-                  );
-                }
-              },
+            : (value) => notifier.updateSensor(mainCam.id, instant: value),
+        onToggleNightAllowed: (!isConfigured || mainCam == null)
+            ? null
+            : notifier.setCameraNightAllowed,
+        onRename: (!isConfigured || mainCam == null)
+            ? null
+            : (newLabel) => notifier.updateSensor(mainCam.id, label: newLabel),
       ),
     );
   }
@@ -970,12 +967,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     OpenQiaraNotifier notifier,
     bool isConfigured,
   ) {
-    if (s.isCamera) {
-      final isManual = _secondaryManualShutter[s.sensorKey] == true;
+    if (s.isSecondaryCamera) {
       final secondaryCameraState = CameraSensorState(
         motion: s.isCameraAlertState,
         shutterOpen: s.shutterOpen,
-        shutterFollows: isManual ? 'none' : (s.nightAllowed ? 'away' : 'all'),
+        shutterFollows: 'all',
         rememberedNightAllowed: s.nightAllowed,
       );
       return Padding(
@@ -987,19 +983,23 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
           detectionLabel: s.cameraDetectionLabel,
           isAlert: s.isCameraAlertState,
           reachable: s.reachable,
+          air: s.air,
+          health: s.health,
+          version: s.version,
+          host: s.host,
+          detect: s.detect,
+          nightAllowed: s.nightAllowed,
+          instant: s.instant,
           camera: secondaryCameraState,
+          onUpdateDetect: !isConfigured
+              ? null
+              : (next) => notifier.updateSensor(s.id, detect: next),
+          onToggleInstant: !isConfigured
+              ? null
+              : (value) => notifier.updateSensor(s.id, instant: value),
           onToggleNightAllowed: !isConfigured
               ? null
               : (allowed) => _toggleSecondaryNightAllowed(s, allowed),
-          onToggleManualShutter: !isConfigured
-              ? null
-              : (manual) => _toggleSecondaryManualShutter(s, manual),
-          onOpenShutter: !isConfigured
-              ? null
-              : () => _setSecondarySensorShutter(s, open: true),
-          onCloseShutter: !isConfigured
-              ? null
-              : () => _setSecondarySensorShutter(s, open: false),
           onRename: !isConfigured
               ? null
               : (newLabel) => notifier.updateSensor(s.id, label: newLabel),
@@ -1029,6 +1029,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     final scheme = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
     final isConfigured = appState.connection != ConnectionStatus.unconfigured;
+    final nonMainSensors = appState.nonMainSensors;
     final rooms = ref.watch(
       settingsProvider.select((async) => async.valueOrNull?.rooms ?? const []),
     );
@@ -1036,14 +1037,27 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     final assignedKeys = <String>{
       for (final room in rooms) ...room.sensorKeys,
     };
+    final sensorByKey = {
+      for (final s in nonMainSensors) s.sensorKey: s,
+    };
 
     final unassignedTiles = <Widget>[
       if (!assignedKeys.contains(RoomGroup.primaryCameraSensorKey))
         _buildPrimaryCameraSensorTile(appState, notifier, isConfigured),
-      ...appState.sensors
+      ...nonMainSensors
           .where((s) => !assignedKeys.contains(s.sensorKey))
           .map((s) => _buildSensorTile(s, notifier, isConfigured)),
     ];
+
+    final visibleRoomIds = <String>[
+      if (unassignedTiles.isNotEmpty) _unassignedRoomId,
+      ...rooms.map((r) => r.id),
+    ];
+    final String? effectiveExpandedRoomId = _allRoomsCollapsed
+        ? null
+        : (_expandedRoomId != null && visibleRoomIds.contains(_expandedRoomId)
+            ? _expandedRoomId
+            : visibleRoomIds.firstOrNull);
 
     return RefreshIndicator(
       onRefresh: () => Future.wait([
@@ -1092,7 +1106,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
                   ),
                 ),
                 child: Text(
-                  '${appState.sensors.length + 1}',
+                  '${nonMainSensors.length + 1}',
                   style: theme.textTheme.labelMedium?.copyWith(
                     fontWeight: FontWeight.w600,
                   ),
@@ -1161,17 +1175,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
           if (unassignedTiles.isNotEmpty)
             RoomGroupSection(
               room: const RoomGroup(
-                id: '__unassigned__',
+                id: _unassignedRoomId,
                 name: 'Non localisé',
               ),
               readOnly: true,
+              expanded: effectiveExpandedRoomId == _unassignedRoomId,
+              onToggleExpand: () => _toggleRoomExpanded(
+                _unassignedRoomId,
+                effectiveExpandedRoomId,
+              ),
               children: unassignedTiles,
             ),
           ...List.generate(rooms.length, (index) {
             final room = rooms[index];
-            final sensorByKey = {
-              for (final s in appState.sensors) s.sensorKey: s,
-            };
             final roomTiles = <Widget>[];
             for (final key in room.sensorKeys) {
               if (key == RoomGroup.primaryCameraSensorKey) {
@@ -1189,15 +1205,26 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
                 }
               }
             }
+            final roomEnv = resolveFirstRoomCameraEnvironment(
+              room.sensorKeys,
+              mainCamera: appState.mainCameraSensor,
+              sensorByKey: sensorByKey,
+            );
             return RoomGroupSection(
               room: room,
+              expanded: effectiveExpandedRoomId == room.id,
+              onToggleExpand: () => _toggleRoomExpanded(
+                room.id,
+                effectiveExpandedRoomId,
+              ),
               canMoveUp: index > 0,
               canMoveDown: index < rooms.length - 1,
               onMoveUp: () => unawaited(_moveRoom(room, delta: -1)),
               onMoveDown: () => unawaited(_moveRoom(room, delta: 1)),
               onEditSensors: () =>
-                  unawaited(_editRoomSensors(room, rooms, appState.sensors)),
+                  unawaited(_editRoomSensors(room, rooms, nonMainSensors)),
               onDelete: () => unawaited(_deleteRoom(room)),
+              cameraEnvironment: roomEnv,
               children: roomTiles,
             );
           }),
@@ -1276,7 +1303,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
           const SizedBox(height: 10),
           CameraTileCard(
             cameraKey: _primaryCameraKey,
-            name: 'Caméra principale',
+            name: appState.primaryCameraLabel,
             connectionStatus: _primaryConnectionStatus(appState),
             expanded: _expandedCameraId == _primaryCameraKey,
             onToggleExpand: () =>
@@ -1287,7 +1314,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
                     : null,
             isPlaying: _playingCameraId == _primaryCameraKey,
             isLoadingStream: _loadingCameraId == _primaryCameraKey,
-            countdownSeconds: 6,
+            countdownSeconds: 3,
             actionInProgress: _cameraActionInProgress,
             upsideDown: appState.cameraUpsideDown ?? false,
             upsideDownBusy: _upsideDownBusyIds.contains(_primaryCameraKey),
@@ -1297,7 +1324,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
                     : _togglePrimaryUpsideDown,
             onPlay: _playCamera,
             onStop: _stopCamera,
-            onFullscreen: () => _openFullscreen(title: 'Caméra principale'),
+            onFullscreen: () =>
+                _openFullscreen(title: appState.primaryCameraLabel),
             footerHint: keepsShutterOpenOnStop
                 ? 'Le cache objectif restera ouvert lors de l\'arrêt du flux.'
                 : null,

@@ -1,4 +1,4 @@
-package com.example.openqiara_app
+package fr.test.openqiara.app
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -15,8 +15,8 @@ class OpenQiaraMonitorService : Service() {
     companion object {
         const val CHANNEL_ID = "openqiara_monitor"
         const val NOTIFICATION_ID = 1001
-        const val ACTION_START_OR_UPDATE = "com.example.openqiara_app.START_OR_UPDATE_MONITOR"
-        const val ACTION_STOP = "com.example.openqiara_app.STOP_MONITOR"
+        const val ACTION_START_OR_UPDATE = "fr.test.openqiara.app.START_OR_UPDATE_MONITOR"
+        const val ACTION_STOP = "fr.test.openqiara.app.STOP_MONITOR"
         const val EXTRA_TITLE = "title"
         const val EXTRA_TEXT = "text"
     }
