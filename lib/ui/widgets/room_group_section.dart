@@ -702,29 +702,41 @@ class RoomEnvironmentCard extends StatelessWidget {
     final airText =
         environment.air != null ? environment.air!.qualityLabel : '—';
 
-    Widget buildValuePill(String value, {Color? color}) {
-      return Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        decoration: BoxDecoration(
-          color: pillBg,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Text(
-          value,
-          style: theme.textTheme.labelSmall?.copyWith(
-            fontWeight: FontWeight.w700,
-            color: color ?? scheme.onSurface,
+    Widget buildMetricRow({
+      required String label,
+      required String value,
+      Color? valueColor,
+    }) {
+      return Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: theme.textTheme.bodySmall?.copyWith(
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurfaceVariant,
+              ),
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
-        ),
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+            decoration: BoxDecoration(
+              color: pillBg,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(
+              value,
+              style: theme.textTheme.labelSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+                color: valueColor ?? scheme.onSurface,
+              ),
+            ),
+          ),
+        ],
       );
     }
-
-    final labelStyle = theme.textTheme.bodySmall?.copyWith(
-      fontWeight: FontWeight.w600,
-      color: scheme.onSurfaceVariant,
-    );
-
-    final showBoth = environment.showTemperature && environment.showAir;
 
     return Card(
       color: cardBg,
@@ -732,7 +744,7 @@ class RoomEnvironmentCard extends StatelessWidget {
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
@@ -751,52 +763,28 @@ class RoomEnvironmentCard extends StatelessWidget {
             ),
             const SizedBox(width: 12),
             Expanded(
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  return FittedBox(
-                    fit: BoxFit.scaleDown,
-                    alignment: Alignment.centerLeft,
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        minWidth: constraints.maxWidth,
-                      ),
-                      child: Row(
-                        mainAxisAlignment: showBoth
-                            ? MainAxisAlignment.spaceEvenly
-                            : MainAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (environment.showTemperature)
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text('Température', style: labelStyle),
-                                const SizedBox(width: 6),
-                                buildValuePill(tempText),
-                              ],
-                            ),
-                          if (showBoth) const SizedBox(width: 12),
-                          if (environment.showAir)
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text('Qualité de l\'air', style: labelStyle),
-                                const SizedBox(width: 6),
-                                buildValuePill(
-                                  airText,
-                                  color: environment.air != null
-                                      ? airColor
-                                      : null,
-                                ),
-                              ],
-                            ),
-                        ],
-                      ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (environment.showTemperature)
+                    buildMetricRow(
+                      label: 'Température',
+                      value: tempText,
                     ),
-                  );
-                },
+                  if (environment.showTemperature && environment.showAir)
+                    const SizedBox(height: 6),
+                  if (environment.showAir)
+                    buildMetricRow(
+                      label: 'Qualité de l\'air',
+                      value: airText,
+                      valueColor: environment.air != null ? airColor : null,
+                    ),
+                ],
               ),
             ),
+            // Réserve la largeur de l'espace (4) + flèche d'accordéon (18) des tuiles capteurs
+            // afin d'aligner parfaitement les pastilles de valeur à droite.
+            const SizedBox(width: 22),
           ],
         ),
       ),

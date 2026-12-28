@@ -3499,6 +3499,7 @@ void main() {
                 dataUsed: 51,
                 mediaUsed: 4,
               ),
+              version: 'v0.1.0-rc.40-20261228-commit-long-abcdef123456',
               detect: const ['human'],
               nightAllowed: false,
               instant: false,
@@ -3542,6 +3543,11 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(AlertDialog), findsOneWidget);
+    expect(find.text('Version'), findsOneWidget);
+    expect(
+      find.text('v0.1.0-rc.40-20261228-commit-long-abcdef123456'),
+      findsOneWidget,
+    );
     expect(find.text('Qualité de l\'air'), findsOneWidget);
     expect(find.text('Excellente'), findsOneWidget);
     expect(find.text('450 ppm'), findsOneWidget);
@@ -3551,6 +3557,7 @@ void main() {
     expect(find.text('62 Mo'), findsOneWidget);
     expect(find.text('51 %'), findsOneWidget);
     expect(find.text('4 %'), findsOneWidget);
+    expect(tester.takeException(), isNull);
 
     await tester.tap(find.text('Fermer'));
     await tester.pumpAndSettle();
@@ -3951,7 +3958,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Salon (r1) déplié : 1 seule ligne (Température + Qualité de l'air, sans Particules/TVOC), affiché en premier
+    // Salon (r1) déplié : 2 lignes (Température puis Qualité de l'air, sans Particules/TVOC), affiché en premier
     expect(find.text('Environnement'), findsNothing);
     expect(find.text('Température'), findsOneWidget);
     expect(find.text('24 °C'), findsOneWidget);
@@ -3979,11 +3986,7 @@ void main() {
     expect(envCard.color, roomBgColor);
     final tempY = tester.getCenter(find.text('Température')).dy;
     final airY = tester.getCenter(find.text('Qualité de l\'air')).dy;
-    expect((tempY - airY).abs(), lessThan(2.0));
-    expect(
-      tester.getCenter(find.text('Température')).dx,
-      lessThan(tester.getCenter(find.text('Qualité de l\'air')).dx),
-    );
+    expect(tempY, lessThan(airY));
     // Les autres pièces sont repliées (accordéon)
     expect(find.text('Détecteur Chambre'), findsNothing);
     expect(find.text('Porte'), findsNothing);
