@@ -26,6 +26,7 @@ import 'package:openqiara_app/ui/widgets/sensor_card.dart';
 
 class _FakeSettingsStorage extends SettingsStorage {
   AppSettings _stored = const AppSettings.empty();
+  String? _fcmTopic;
 
   @override
   Future<AppSettings> load() async => _stored;
@@ -36,8 +37,17 @@ class _FakeSettingsStorage extends SettingsStorage {
   }
 
   @override
+  Future<String?> readFcmTopic() async => _fcmTopic;
+
+  @override
+  Future<void> saveFcmTopic(String? topic) async {
+    _fcmTopic = (topic == null || topic.trim().isEmpty) ? null : topic.trim();
+  }
+
+  @override
   Future<void> clear() async {
     _stored = const AppSettings.empty();
+    _fcmTopic = null;
   }
 }
 
@@ -728,7 +738,6 @@ void main() {
       ),
     );
     final fakeResolver = _FakeIpResolverClient()..publicIp = '203.0.113.42';
-    var onLocalNetwork = false;
     var secondaryExternalReachable = false;
 
     await tester.pumpWidget(
@@ -741,12 +750,6 @@ void main() {
             String baseUrl, {
             String adminPassword = '',
           }) async {
-            if (onLocalNetwork && baseUrl == 'http://192.168.1.50') {
-              return const LocalCameraProbeResult(
-                cameraIp: '192.168.1.50',
-                authState: CameraAuthProbeState.authenticated,
-              );
-            }
             // Port 8353 toujours joignable en externe ; 8354 contrôlé par secondaryExternalReachable
             if (baseUrl.contains(':8353') ||
                 (secondaryExternalReachable && baseUrl.contains(':8354'))) {
@@ -872,10 +875,8 @@ void main() {
     saved = await storage.load();
     expect(saved.cameraExternalPorts['30'], 8360);
 
-    // 3. Bascule sur IP dynamique hors domicile -> refresh désactivé et IP non écrasée
-    fakeResolver.publicIp = '198.51.100.77';
-    const dynamicRadioLabel =
-        'IP dynamique : (mise à jour auto depuis le domicile)';
+    // 3. Bascule sur IP dynamique (pilotée par les notifications de la caméra)
+    const dynamicRadioLabel = 'IP dynamique (mise à jour automatique)';
     await tester.scrollUntilVisible(
       find.text(dynamicRadioLabel),
       -250,
@@ -886,42 +887,25 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(
-      find.text(
-        'Actualisation impossible : le téléphone doit être sur le réseau local du domicile.',
-      ),
+      find.text('En attente de l\'IP publique de la caméra'),
       findsOneWidget,
     );
-    final disabledRefreshBtn = tester.widget<IconButton>(
+    expect(
       find.byKey(const ValueKey('refresh_dynamic_ip_button')),
+      findsNothing,
     );
-    expect(disabledRefreshBtn.onPressed, isNull);
 
-    // Une fois de retour sur le réseau local du domicile -> refresh autorisé et IP mise à jour
-    onLocalNetwork = true;
-    await tester.scrollUntilVisible(
-      find.text('Connexion depuis le domicile'),
-      -250,
-      scrollable: find.byType(Scrollable).first,
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Connexion depuis le domicile'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Tester la connexion locale'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Connexion depuis Internet'));
-    await tester.pumpAndSettle();
+    saved = await storage.load();
+    expect(saved.internetAccessMode, InternetAccessMode.dynamicPublicIp);
+    expect(saved.usesDynamicPublicIp, isTrue);
 
-    await tester.scrollUntilVisible(
-      find.byKey(const ValueKey('refresh_dynamic_ip_button')),
-      200,
-      scrollable: find.byType(Scrollable).first,
+    // Réception d'une notification public_ip_changed de la caméra -> IP prise en compte
+    final scopeContainer = ProviderScope.containerOf(
+      tester.element(find.byType(SettingsForm)),
     );
-    await tester.pumpAndSettle();
-    final enabledRefreshBtn = tester.widget<IconButton>(
-      find.byKey(const ValueKey('refresh_dynamic_ip_button')),
-    );
-    expect(enabledRefreshBtn.onPressed, isNotNull);
-    await tester.tap(find.byKey(const ValueKey('refresh_dynamic_ip_button')));
+    await scopeContainer
+        .read(settingsProvider.notifier)
+        .applyDynamicPublicIp('198.51.100.77');
     await tester.pumpAndSettle();
 
     expect(find.text('Dernière IP : 198.51.100.77'), findsOneWidget);
@@ -1570,11 +1554,8 @@ void main() {
     expect(find.text('Système'), findsOneWidget);
     expect(find.text('Version d\'openqiarad'), findsOneWidget);
     expect(find.text('v1.4.2'), findsOneWidget);
-    expect(find.text('Exécution en arrière-plan (Android)'), findsOneWidget);
-    expect(
-      find.text('Réception des alarmes même écran verrouillé'),
-      findsOneWidget,
-    );
+    expect(find.text('Notifications push (Firebase)'), findsOneWidget);
+    expect(find.text('Exécution en arrière-plan (Android)'), findsNothing);
 
     // 1. Switch mises à jour de la caméra (nouveau libellé)
     expect(find.text('Activer les mises à jour de la caméra'), findsOneWidget);
@@ -2115,7 +2096,6 @@ void main() {
       await storage.save(
         AppSettings(
           adminPassword: primaryPassword,
-          backgroundMonitoring: false,
           localCameraIp: '127.0.0.1',
           internetAccessEnabled: true,
           internetAccessMode: InternetAccessMode.fixedPublicIp,
@@ -2281,7 +2261,6 @@ void main() {
       await storage.save(
         AppSettings(
           adminPassword: '',
-          backgroundMonitoring: false,
           localCameraIp: '127.0.0.1',
           internetAccessEnabled: true,
           internetAccessMode: InternetAccessMode.fixedPublicIp,
@@ -3254,7 +3233,6 @@ void main() {
       await storage.save(
         AppSettings(
           adminPassword: '',
-          backgroundMonitoring: false,
           localCameraIp: '127.0.0.1',
           internetAccessEnabled: true,
           internetAccessMode: InternetAccessMode.fixedPublicIp,
@@ -3769,7 +3747,6 @@ void main() {
             AppSettings.primaryCameraPortKey: server.port,
           },
           adminPassword: '',
-          backgroundMonitoring: false,
         ),
       );
       final container = ProviderContainer(

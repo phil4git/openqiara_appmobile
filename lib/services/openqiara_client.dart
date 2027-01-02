@@ -8,6 +8,27 @@ class SseMessage {
   const SseMessage(this.event, this.data);
 }
 
+class PushServerConfig {
+  final bool enabled;
+  final String pushSecret;
+  final int publicIpIntervalMinutes;
+
+  const PushServerConfig({
+    required this.enabled,
+    required this.pushSecret,
+    this.publicIpIntervalMinutes = 10,
+  });
+
+  factory PushServerConfig.fromJson(Map<String, dynamic> json) {
+    return PushServerConfig(
+      enabled: json['enabled'] == true,
+      pushSecret: json['push_secret']?.toString().trim() ?? '',
+      publicIpIntervalMinutes:
+          (json['public_ip_interval_minutes'] as num?)?.toInt() ?? 10,
+    );
+  }
+}
+
 class OpenQiaraClient {
   final String baseUrl;
   final String adminPassword;
@@ -187,6 +208,31 @@ class OpenQiaraClient {
       return (res.data as Map)['auto'] as bool;
     }
     return auto;
+  }
+
+  /// GET /api/v1/config/push : lit la configuration push Firebase (dont push_secret)
+  Future<PushServerConfig> fetchPushConfig() async {
+    final res = await _dio.get('/api/v1/config/push');
+    if (res.data is Map) {
+      return PushServerConfig.fromJson(
+        Map<String, dynamic>.from(res.data as Map),
+      );
+    }
+    return const PushServerConfig(enabled: false, pushSecret: '');
+  }
+
+  /// PUT /api/v1/config/push : active ou désactive les notifications push Firebase
+  Future<PushServerConfig> setPushEnabled(bool enabled) async {
+    final res = await _dio.put(
+      '/api/v1/config/push',
+      data: {'enabled': enabled},
+    );
+    if (res.data is Map) {
+      return PushServerConfig.fromJson(
+        Map<String, dynamic>.from(res.data as Map),
+      );
+    }
+    return PushServerConfig(enabled: enabled, pushSecret: '');
   }
 
   /// GET /api/v1/config/web : lit l'état de l'interface web embarquée

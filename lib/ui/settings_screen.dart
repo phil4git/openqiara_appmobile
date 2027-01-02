@@ -35,7 +35,6 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
   final Map<String, TextEditingController> _portCtrls = {};
 
   String _adminPassword = '';
-  bool _backgroundMonitoring = true;
   String _localCameraIp = '';
   bool _internetAccessEnabled = false;
   InternetAccessMode _internetAccessMode = InternetAccessMode.fixedPublicIp;
@@ -71,7 +70,6 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     _hydrated = current != null;
     final initial = current ?? const AppSettings.empty();
     _adminPassword = initial.adminPassword;
-    _backgroundMonitoring = initial.backgroundMonitoring;
     _localCameraIp = initial.knownLocalCameraIp;
     _internetAccessEnabled = initial.internetAccessEnabled;
     _internetAccessMode = initial.internetAccessMode;
@@ -129,7 +127,6 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
 
   AppSettings _buildDraftSettings({
     String? adminPassword,
-    bool? backgroundMonitoring,
     String? localCameraIp,
     bool? internetAccessEnabled,
     InternetAccessMode? internetAccessMode,
@@ -142,7 +139,6 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
         ref.read(settingsProvider).valueOrNull?.rooms ?? const [];
     return AppSettings(
       adminPassword: adminPassword ?? _adminPassword,
-      backgroundMonitoring: backgroundMonitoring ?? _backgroundMonitoring,
       localCameraIp: localCameraIp ?? _localCameraIp,
       internetAccessEnabled: internetAccessEnabled ?? _internetAccessEnabled,
       internetAccessMode: internetAccessMode ?? _internetAccessMode,
@@ -188,7 +184,6 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
   }) async {
     setState(() {
       _adminPassword = next.adminPassword;
-      _backgroundMonitoring = next.backgroundMonitoring;
       _localCameraIp = next.knownLocalCameraIp;
       _internetAccessEnabled = next.internetAccessEnabled;
       _internetAccessMode = next.internetAccessMode;
@@ -241,15 +236,34 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     }
   }
 
-  Future<void> _toggleBackgroundMonitoring(bool enabled) async {
-    final current =
-        ref.read(settingsProvider).valueOrNull ?? _buildDraftSettings();
-    await _persistSettings(
-      current.copyWith(backgroundMonitoring: enabled),
-      feedbackMessage: enabled
-          ? 'Exécution en arrière-plan activée.'
-          : 'Exécution en arrière-plan désactivée.',
-    );
+  Future<void> _togglePushNotifications(bool enabled) async {
+    setState(() => _systemBusy = true);
+    try {
+      await ref.read(openQiaraProvider.notifier).setPushEnabled(enabled);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              enabled
+                  ? 'Notifications push Firebase activées.'
+                  : 'Notifications push Firebase désactivées.',
+            ),
+          ),
+        );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('Impossible de modifier les notifications push : $e'),
+          ),
+        );
+    } finally {
+      if (mounted) setState(() => _systemBusy = false);
+    }
   }
 
   /// Sonde la caméra principale sur son URL locale : si elle répond, le téléphone
@@ -436,62 +450,17 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     return parsed;
   }
 
-  Future<bool> _verifyOnLocalNetwork() async {
-    final localIp = IpResolverClient.extractCleanHost(_localCameraIp);
-    if (localIp.isEmpty) {
-      if (mounted) setState(() => _isOnLocalNetwork = false);
-      return false;
-    }
-    try {
-      final res = await ref.read(localCameraProbeProvider)(
-        IpResolverClient.buildLocalCameraBaseUrl(localIp),
-        adminPassword: _adminPassword,
-      );
-      final onLocal = res.authState != CameraAuthProbeState.passwordRequired;
-      if (mounted) {
-        setState(() => _isOnLocalNetwork = onLocal);
-      }
-      return onLocal;
-    } catch (_) {
-      if (mounted) {
-        setState(() => _isOnLocalNetwork = false);
-      }
-      return false;
-    }
-  }
-
   Future<void> _fetchPublicIpForCurrentMode({
     required bool autoSaveWhenValid,
   }) async {
     if (_publicIpLoading) return;
+    if (_internetAccessMode != InternetAccessMode.fixedPublicIp) return;
     setState(() {
       _publicIpLoading = true;
       _publicIpLookupError = null;
     });
 
     try {
-      if (_internetAccessMode == InternetAccessMode.dynamicPublicIp) {
-        final onLocal = await _verifyOnLocalNetwork();
-        if (!mounted) return;
-        if (!onLocal) {
-          setState(() {
-            _publicIpLoading = false;
-            _publicIpLookupError =
-                'Actualisation impossible : le téléphone doit être sur le réseau local du domicile.';
-          });
-          if (autoSaveWhenValid && _internetAccessEnabled) {
-            final draft = _buildDraftSettings();
-            if (draft.hasValidPublicUrl) {
-              await _persistSettings(draft);
-              if (mounted) {
-                unawaited(_probeExternalCameras(overrideSettings: draft));
-              }
-            }
-          }
-          return;
-        }
-      }
-
       final ip = await ref.read(ipResolverProvider).fetchPublicIpv4();
       if (!mounted) return;
       if (_internetAccessMode == InternetAccessMode.fixedPublicIp) {
@@ -500,8 +469,6 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
           _fixedPublicIpCtrl.selection =
               TextSelection.collapsed(offset: ip.length);
         }
-      } else if (_internetAccessMode == InternetAccessMode.dynamicPublicIp) {
-        _dynamicPublicIp = ip;
       }
       setState(() => _publicIpLoading = false);
 
@@ -555,11 +522,8 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     final needsFixedLookup =
         _internetAccessMode == InternetAccessMode.fixedPublicIp &&
             _fixedPublicIpCtrl.text.trim().isEmpty;
-    final needsDynamicLookup =
-        _internetAccessMode == InternetAccessMode.dynamicPublicIp &&
-            !IpResolverClient.isValidIpv4Address(_dynamicPublicIp);
 
-    if (needsFixedLookup || needsDynamicLookup) {
+    if (needsFixedLookup) {
       await _fetchPublicIpForCurrentMode(autoSaveWhenValid: true);
       return;
     }
@@ -585,7 +549,15 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     }
 
     if (mode == InternetAccessMode.dynamicPublicIp) {
-      await _fetchPublicIpForCurrentMode(autoSaveWhenValid: true);
+      final draft = _buildDraftSettings(internetAccessMode: mode);
+      await _persistSettings(draft);
+      if (mounted) {
+        if (draft.hasValidPublicUrl) {
+          unawaited(_probeExternalCameras(overrideSettings: draft));
+        } else {
+          setState(() => _externalReachable.clear());
+        }
+      }
       return;
     }
 
@@ -621,11 +593,6 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     }
     if (_internetAccessMode == InternetAccessMode.domainName &&
         !IpResolverClient.isValidDomainName(domain)) {
-      setState(() => _internetValidationError = null);
-      return;
-    }
-    if (_internetAccessMode == InternetAccessMode.dynamicPublicIp &&
-        !IpResolverClient.isValidIpv4Address(_dynamicPublicIp)) {
       setState(() => _internetValidationError = null);
       return;
     }
@@ -1323,9 +1290,7 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
                     value: InternetAccessMode.dynamicPublicIp,
                     contentPadding: EdgeInsets.zero,
                     dense: true,
-                    title: Text(
-                      'IP dynamique : (mise à jour auto depuis le domicile)',
-                    ),
+                    title: Text('IP dynamique (mise à jour automatique)'),
                   ),
                   if (_internetAccessMode ==
                       InternetAccessMode.dynamicPublicIp) ...[
@@ -1340,54 +1305,26 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(color: borderColor),
                       ),
-                      child: Row(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  _dynamicPublicIp.isNotEmpty
-                                      ? 'Dernière IP : $_dynamicPublicIp'
-                                      : _publicIpLoading
-                                          ? 'Détection de l\'IP publique...'
-                                          : 'IP publique non détectée',
-                                  style: theme.textTheme.bodyMedium?.copyWith(
-                                    fontFamily: _dynamicPublicIp.isNotEmpty
-                                        ? 'monospace'
-                                        : null,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  'Mise à jour automatiquement dès que le téléphone est sur le réseau du domicile.',
-                                  style: theme.textTheme.bodySmall?.copyWith(
-                                    color: scheme.onSurfaceVariant,
-                                  ),
-                                ),
-                              ],
+                          Text(
+                            _dynamicPublicIp.isNotEmpty
+                                ? 'Dernière IP : $_dynamicPublicIp'
+                                : 'En attente de l\'IP publique de la caméra',
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              fontFamily: _dynamicPublicIp.isNotEmpty
+                                  ? 'monospace'
+                                  : null,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
-                          IconButton(
-                            key: const ValueKey('refresh_dynamic_ip_button'),
-                            tooltip: _isOnLocalNetwork
-                                ? 'Actualiser l\'IP publique'
-                                : 'Disponible uniquement sur le réseau local du domicile',
-                            onPressed: (_publicIpLoading || !_isOnLocalNetwork)
-                                ? null
-                                : () => _fetchPublicIpForCurrentMode(
-                                      autoSaveWhenValid: true,
-                                    ),
-                            icon: _publicIpLoading
-                                ? const SizedBox(
-                                    width: 16,
-                                    height: 16,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(Icons.refresh, size: 18),
+                          const SizedBox(height: 2),
+                          Text(
+                            'Mise à jour automatiquement par les notifications de changement d\'IP reçues de la caméra.',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                            ),
                           ),
                         ],
                       ),
@@ -1611,7 +1548,6 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
       final loadedLocalIp = loaded.knownLocalCameraIp;
       final changed = !_hydrated ||
           _adminPassword != loaded.adminPassword ||
-          _backgroundMonitoring != loaded.backgroundMonitoring ||
           _localCameraIp != loadedLocalIp ||
           _internetAccessEnabled != loaded.internetAccessEnabled ||
           _internetAccessMode != loaded.internetAccessMode ||
@@ -1633,7 +1569,6 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
         _hydrated = true;
         setState(() {
           _adminPassword = loaded.adminPassword;
-          _backgroundMonitoring = loaded.backgroundMonitoring;
           _localCameraIp = loadedLocalIp;
           _internetAccessEnabled = loaded.internetAccessEnabled;
           _internetAccessMode = loaded.internetAccessMode;
@@ -1951,11 +1886,15 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
               const SizedBox(height: 8),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                value: _backgroundMonitoring,
-                onChanged: _toggleBackgroundMonitoring,
-                title: const Text('Exécution en arrière-plan (Android)'),
-                subtitle: const Text(
-                  'Réception des alarmes même écran verrouillé',
+                value: appState.pushEnabled ?? false,
+                onChanged: (canUseSystemActions && appState.pushEnabled != null)
+                    ? _togglePushNotifications
+                    : null,
+                title: const Text('Notifications push (Firebase)'),
+                subtitle: Text(
+                  appState.pushEnabled != null
+                      ? 'Alertes d\'alarme et mise à jour d\'IP publique même application fermée'
+                      : 'Non disponible sur cette version d\'openqiarad',
                 ),
               ),
               SwitchListTile(

@@ -5,7 +5,6 @@ import '../services/ip_resolver_client.dart';
 
 class SettingsStorage {
   static const _keyPassword = 'openqiara_admin_password';
-  static const _keyBackgroundMonitoring = 'openqiara_background_monitoring';
   static const _keyLocalCameraIp = 'openqiara_local_camera_ip';
   static const _keyInternetAccessEnabled = 'openqiara_internet_access_enabled';
   static const _keyInternetAccessMode = 'openqiara_internet_access_mode';
@@ -14,6 +13,7 @@ class SettingsStorage {
   static const _keyDynamicPublicIp = 'openqiara_dynamic_public_ip';
   static const _keyCameraExternalPorts = 'openqiara_camera_external_ports';
   static const _keyRooms = 'openqiara_rooms';
+  static const _keyFcmTopic = 'openqiara_fcm_topic';
 
   // Clés historiques conservées en lecture seule pour migration transparente
   static const _legacyKeyConnectionMode = 'openqiara_connection_mode';
@@ -82,7 +82,6 @@ class SettingsStorage {
   Future<AppSettings> load() async {
     final values = await Future.wait([
       _storage.read(key: _keyPassword),
-      _storage.read(key: _keyBackgroundMonitoring),
       _storage.read(key: _keyLocalCameraIp),
       _storage.read(key: _keyInternetAccessEnabled),
       _storage.read(key: _keyInternetAccessMode),
@@ -96,17 +95,16 @@ class SettingsStorage {
     ]);
 
     final password = values[0] ?? '';
-    final backgroundMonitoring = values[1] != 'false';
-    var localCameraIp = IpResolverClient.extractCleanHost(values[2] ?? '');
-    final rawInternetEnabled = values[3];
-    final rawInternetMode = values[4];
-    var fixedPublicIp = IpResolverClient.extractCleanHost(values[5] ?? '');
-    var domainName = IpResolverClient.extractCleanHost(values[6] ?? '');
-    var dynamicPublicIp = IpResolverClient.extractCleanHost(values[7] ?? '');
-    final cameraExternalPorts = _decodePorts(values[8]);
-    final legacyMode = values[9];
-    final legacyDirectUrl = (values[10] ?? '').trim();
-    final rooms = _decodeRooms(values[11]);
+    var localCameraIp = IpResolverClient.extractCleanHost(values[1] ?? '');
+    final rawInternetEnabled = values[2];
+    final rawInternetMode = values[3];
+    var fixedPublicIp = IpResolverClient.extractCleanHost(values[4] ?? '');
+    var domainName = IpResolverClient.extractCleanHost(values[5] ?? '');
+    var dynamicPublicIp = IpResolverClient.extractCleanHost(values[6] ?? '');
+    final cameraExternalPorts = _decodePorts(values[7]);
+    final legacyMode = values[8];
+    final legacyDirectUrl = (values[9] ?? '').trim();
+    final rooms = _decodeRooms(values[10]);
 
     bool internetAccessEnabled;
     InternetAccessMode internetAccessMode;
@@ -144,7 +142,6 @@ class SettingsStorage {
 
     return AppSettings(
       adminPassword: password,
-      backgroundMonitoring: backgroundMonitoring,
       localCameraIp: localCameraIp,
       internetAccessEnabled: internetAccessEnabled,
       internetAccessMode: internetAccessMode,
@@ -159,10 +156,6 @@ class SettingsStorage {
   Future<void> save(AppSettings settings) async {
     await Future.wait([
       _storage.write(key: _keyPassword, value: settings.adminPassword),
-      _storage.write(
-        key: _keyBackgroundMonitoring,
-        value: settings.backgroundMonitoring ? 'true' : 'false',
-      ),
       _storage.write(
         key: _keyLocalCameraIp,
         value: settings.knownLocalCameraIp,
@@ -196,6 +189,21 @@ class SettingsStorage {
         value: jsonEncode(settings.rooms.map((r) => r.toJson()).toList()),
       ),
     ]);
+  }
+
+  Future<String?> readFcmTopic() async {
+    final raw = await _storage.read(key: _keyFcmTopic);
+    final trimmed = raw?.trim() ?? '';
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  Future<void> saveFcmTopic(String? topic) async {
+    final trimmed = topic?.trim() ?? '';
+    if (trimmed.isEmpty) {
+      await _storage.delete(key: _keyFcmTopic);
+    } else {
+      await _storage.write(key: _keyFcmTopic, value: trimmed);
+    }
   }
 
   Future<void> clear() => _storage.deleteAll();

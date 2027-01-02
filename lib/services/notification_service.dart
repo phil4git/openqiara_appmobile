@@ -1,6 +1,5 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import '../models/openqiara_models.dart';
 
@@ -85,8 +84,6 @@ String? _resolveTriggeredBy(String? triggeredBy, List<Sensor> sensors) {
 
 class NotificationService {
   static final NotificationService instance = NotificationService();
-
-  static const _monitorChannel = MethodChannel('openqiara/monitor_service');
 
   static const _legacyAlarmAlertChannelId = 'openqiara_alarm_alert';
   static const alarmAlertChannelId = 'openqiara_alarm_alert_v2';
@@ -246,27 +243,5 @@ class NotificationService {
     } catch (_) {
       // Ignore silencieusement si le démon de notifications est indisponible
     }
-  }
-
-  Future<void> startOrUpdateMonitorService({
-    String title = 'OpenQiara',
-    required String text,
-  }) async {
-    if (kIsWeb || !Platform.isAndroid) return;
-    try {
-      await _monitorChannel.invokeMethod('start', {
-        'title': title,
-        'text': text,
-      });
-    } catch (_) {
-      // Ignore si hors contexte Activity Android (ex. tests)
-    }
-  }
-
-  Future<void> stopMonitorService() async {
-    if (kIsWeb || !Platform.isAndroid) return;
-    try {
-      await _monitorChannel.invokeMethod('stop');
-    } catch (_) {}
   }
 }

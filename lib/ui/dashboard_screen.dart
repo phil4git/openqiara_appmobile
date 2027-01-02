@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -56,8 +55,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
   final Map<String, bool> _secondaryReachable = {};
   final Map<String, bool> _secondaryUpsideDown = {};
   final Set<String> _upsideDownBusyIds = {};
-  Timer? _dynamicPublicIpTimer;
-  bool _dynamicPublicIpCheckInProgress = false;
   bool _wasPlayingBeforeBackground = false;
   bool _cameraActionInProgress = false;
   bool _primaryCameraUnreachable = false;
@@ -94,7 +91,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
       final loaded = ref.read(settingsProvider).valueOrNull;
       if (loaded != null) {
         _maybeLaunchAssociationOnStartup(loaded);
-        _updateDynamicPublicIpSchedule(loaded);
       }
     });
   }
@@ -137,7 +133,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
       unawaited(sub.cancel());
     }
     _playerSubs.clear();
-    _dynamicPublicIpTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _player.dispose();
     super.dispose();
@@ -154,41 +149,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     }
     if (isCameraFirstFrameReady(_player.state)) {
       setState(_clearCameraLoading);
-    }
-  }
-
-  void _updateDynamicPublicIpSchedule(AppSettings settings) {
-    if (!settings.usesDynamicPublicIp) {
-      _dynamicPublicIpTimer?.cancel();
-      _dynamicPublicIpTimer = null;
-      return;
-    }
-    final alreadyScheduled = _dynamicPublicIpTimer != null;
-    _dynamicPublicIpTimer ??= Timer.periodic(
-      const Duration(minutes: 5),
-      (_) => unawaited(_checkDynamicPublicIpIfAtHome()),
-    );
-    if (!alreadyScheduled) {
-      unawaited(_checkDynamicPublicIpIfAtHome());
-    }
-  }
-
-  Future<void> _checkDynamicPublicIpIfAtHome() async {
-    if (_dynamicPublicIpCheckInProgress || !mounted) return;
-    final current = ref.read(settingsProvider).valueOrNull;
-    if (current == null || !current.usesDynamicPublicIp) {
-      _dynamicPublicIpTimer?.cancel();
-      _dynamicPublicIpTimer = null;
-      return;
-    }
-    _dynamicPublicIpCheckInProgress = true;
-    try {
-      await ref.read(settingsProvider.notifier).refreshDynamicPublicIpIfAtHome(
-            probe: ref.read(localCameraProbeProvider),
-            resolver: ref.read(ipResolverProvider),
-          );
-    } finally {
-      _dynamicPublicIpCheckInProgress = false;
     }
   }
 
@@ -483,8 +443,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final notifier = ref.read(openQiaraProvider.notifier);
-    final keepSseInBackground = Platform.isAndroid &&
-        (ref.read(settingsProvider).valueOrNull?.backgroundMonitoring ?? true);
 
     switch (state) {
       case AppLifecycleState.paused:
@@ -493,29 +451,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
           _wasPlayingBeforeBackground = true;
           _player.pause();
         }
-        if (!keepSseInBackground) {
-          notifier.pauseForBackground();
-        }
+        notifier.pauseForBackground();
         break;
 
       case AppLifecycleState.resumed:
-        if (!keepSseInBackground) {
+        unawaited(() async {
+          await ref.read(settingsProvider.notifier).reloadFromStorage();
+          if (!mounted) return;
           notifier.resumeFromBackground();
-        } else {
-          final conn = ref.read(openQiaraProvider).connection;
-          if (conn == ConnectionStatus.paused ||
-              conn == ConnectionStatus.reconnecting) {
-            notifier.forceReconnect();
-          } else if (conn == ConnectionStatus.connected) {
-            notifier.refreshSensors();
-            notifier.refreshAlarmConfig();
-          }
-        }
+        }());
         if (_wasPlayingBeforeBackground) {
           _wasPlayingBeforeBackground = false;
           _player.play();
         }
-        unawaited(_checkDynamicPublicIpIfAtHome());
         break;
 
       case AppLifecycleState.inactive:
@@ -1386,7 +1334,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
       final loaded = next.valueOrNull;
       if (loaded != null) {
         _maybeLaunchAssociationOnStartup(loaded);
-        _updateDynamicPublicIpSchedule(loaded);
       }
     });
 

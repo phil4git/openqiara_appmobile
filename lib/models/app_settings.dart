@@ -87,7 +87,6 @@ class AppSettings {
   static const String primaryCameraPortKey = '__primary__';
 
   final String adminPassword;
-  final bool backgroundMonitoring;
   final String localCameraIp;
   final bool internetAccessEnabled;
   final InternetAccessMode internetAccessMode;
@@ -99,7 +98,6 @@ class AppSettings {
 
   const AppSettings({
     required this.adminPassword,
-    this.backgroundMonitoring = true,
     this.localCameraIp = '',
     this.internetAccessEnabled = false,
     this.internetAccessMode = InternetAccessMode.fixedPublicIp,
@@ -112,7 +110,6 @@ class AppSettings {
 
   const AppSettings.empty()
       : adminPassword = '',
-        backgroundMonitoring = true,
         localCameraIp = '',
         internetAccessEnabled = false,
         internetAccessMode = InternetAccessMode.fixedPublicIp,
@@ -272,7 +269,6 @@ class AppSettings {
 
   AppSettings copyWith({
     String? adminPassword,
-    bool? backgroundMonitoring,
     String? localCameraIp,
     bool? internetAccessEnabled,
     InternetAccessMode? internetAccessMode,
@@ -284,7 +280,6 @@ class AppSettings {
   }) {
     return AppSettings(
       adminPassword: adminPassword ?? this.adminPassword,
-      backgroundMonitoring: backgroundMonitoring ?? this.backgroundMonitoring,
       localCameraIp: localCameraIp ?? this.localCameraIp,
       internetAccessEnabled:
           internetAccessEnabled ?? this.internetAccessEnabled,

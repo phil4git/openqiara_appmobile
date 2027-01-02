@@ -39,6 +39,11 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
     }
+
+    lint {
+        // AGP 9.3.1 lint calls JDK 21 List.removeLast() on Kotlin PSI when running under JDK 17.
+        checkReleaseBuilds = false
+    }
 }
 
 kotlin {

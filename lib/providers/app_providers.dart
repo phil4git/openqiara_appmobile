@@ -6,6 +6,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/app_settings.dart';
 import '../models/openqiara_models.dart';
+import '../services/fcm_service.dart';
 import '../services/ip_resolver_client.dart';
 import '../services/notification_service.dart';
 import '../services/openqiara_client.dart';
@@ -17,6 +18,10 @@ final settingsStorageProvider = Provider<SettingsStorage>(
 
 final notificationServiceProvider = Provider<NotificationService>(
   (ref) => NotificationService.instance,
+);
+
+final fcmServiceProvider = Provider<FcmService>(
+  (ref) => FcmService.instance,
 );
 
 final ipResolverProvider = Provider<IpResolverClient>(
@@ -155,6 +160,35 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
   }
 
   Future<void> updateSettings(AppSettings next) async {
+    await ref.read(settingsStorageProvider).save(next);
+    state = AsyncData(next);
+  }
+
+  /// Recharge les réglages depuis le stockage chiffré (utile au retour au
+  /// premier plan si le handler FCM en arrière-plan a mis à jour `dynamicPublicIp`).
+  Future<void> reloadFromStorage() async {
+    final loaded = await ref.read(settingsStorageProvider).load();
+    final current = state.valueOrNull;
+    if (current != null &&
+        current.dynamicPublicIp == loaded.dynamicPublicIp &&
+        current.localCameraIp == loaded.localCameraIp &&
+        current.adminPassword == loaded.adminPassword) {
+      return;
+    }
+    state = AsyncData(loaded);
+  }
+
+  /// Applique en mémoire une nouvelle IP publique dynamique reçue par notification
+  /// `public_ip_changed` de la caméra.
+  Future<void> applyDynamicPublicIp(String newIp) async {
+    final cleanIp = IpResolverClient.extractCleanHost(newIp);
+    if (!IpResolverClient.isValidIpv4Address(cleanIp)) return;
+    final current = state.valueOrNull ??
+        await ref.read(settingsStorageProvider).load();
+    if (IpResolverClient.extractCleanHost(current.dynamicPublicIp) == cleanIp) {
+      return;
+    }
+    final next = current.copyWith(dynamicPublicIp: cleanIp);
     await ref.read(settingsStorageProvider).save(next);
     state = AsyncData(next);
   }
@@ -437,6 +471,7 @@ class OpenQiaraState {
   final CameraSensorState camera;
   final SirenConfigState sirenConfig;
   final bool? autoUpdateEnabled;
+  final bool? pushEnabled;
   final bool? webUiEnabled;
   final bool? homeKitEnabled;
   final bool? cameraUpsideDown;
@@ -453,6 +488,7 @@ class OpenQiaraState {
     this.camera = const CameraSensorState(shutterFollows: 'all'),
     this.sirenConfig = const SirenConfigState(),
     this.autoUpdateEnabled,
+    this.pushEnabled,
     this.webUiEnabled,
     this.homeKitEnabled,
     this.cameraUpsideDown,
@@ -493,6 +529,7 @@ class OpenQiaraState {
     CameraSensorState? camera,
     SirenConfigState? sirenConfig,
     bool? autoUpdateEnabled,
+    bool? pushEnabled,
     bool? webUiEnabled,
     bool? homeKitEnabled,
     bool? cameraUpsideDown,
@@ -509,6 +546,7 @@ class OpenQiaraState {
       camera: camera ?? this.camera,
       sirenConfig: sirenConfig ?? this.sirenConfig,
       autoUpdateEnabled: autoUpdateEnabled ?? this.autoUpdateEnabled,
+      pushEnabled: pushEnabled ?? this.pushEnabled,
       webUiEnabled: webUiEnabled ?? this.webUiEnabled,
       homeKitEnabled: homeKitEnabled ?? this.homeKitEnabled,
       cameraUpsideDown: cameraUpsideDown ?? this.cameraUpsideDown,
@@ -529,19 +567,29 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
   int _retryAttempt = 0;
   int _sessionGen = 0;
   bool _isBackgrounded = false;
-  bool _backgroundMonitoringEnabled = true;
   AlarmStatus? _lastAlarmBaseline;
   Map<String, dynamic>? _homeKitConfig;
   NotificationService? _notifications;
+  FcmService? _fcm;
+  StreamSubscription<String>? _fcmPublicIpSub;
 
   @override
   OpenQiaraState build() {
     final notifications = ref.read(notificationServiceProvider);
+    final fcm = ref.read(fcmServiceProvider);
+    final storage = ref.read(settingsStorageProvider);
     _notifications = notifications;
+    _fcm = fcm;
+
+    _fcmPublicIpSub?.cancel();
+    _fcmPublicIpSub = fcm.onPublicIpChanged.listen((ip) {
+      unawaited(ref.read(settingsProvider.notifier).applyDynamicPublicIp(ip));
+    });
 
     ref.onDispose(() {
       _teardown();
-      notifications.stopMonitorService();
+      _fcmPublicIpSub?.cancel();
+      _fcmPublicIpSub = null;
     });
 
     final primarySnapshot = ref.watch(
@@ -550,13 +598,12 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
         if (s == null) return null;
         return (
           adminPassword: s.adminPassword,
-          backgroundMonitoring: s.backgroundMonitoring,
           localCameraIp: s.localCameraIp,
           internetAccessEnabled: s.internetAccessEnabled,
           internetAccessMode: s.internetAccessMode,
           fixedPublicIp: s.fixedPublicIp,
           domainName: s.domainName,
-          dynamicPublicIp: s.dynamicPublicIp,
+          dynamicPublicIp: s.usesDynamicPublicIp ? s.dynamicPublicIp : '',
           primaryExternalPort: s.primaryExternalPort,
         );
       }),
@@ -565,7 +612,6 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
         ? null
         : AppSettings(
             adminPassword: primarySnapshot.adminPassword,
-            backgroundMonitoring: primarySnapshot.backgroundMonitoring,
             localCameraIp: primarySnapshot.localCameraIp,
             internetAccessEnabled: primarySnapshot.internetAccessEnabled,
             internetAccessMode: primarySnapshot.internetAccessMode,
@@ -584,8 +630,9 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
 
     if (settings == null || !settings.isConfigured) {
       _settings = null;
-      _backgroundMonitoringEnabled = false;
-      Future.microtask(notifications.stopMonitorService);
+      if (settings != null && !settings.isConfigured) {
+        Future.microtask(() => fcm.unsubscribeAll(storage: storage));
+      }
       return const OpenQiaraState(
         connection: ConnectionStatus.unconfigured,
         lastMessage: 'Associez la caméra OpenQiara dans les réglages.',
@@ -594,19 +641,11 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
 
     _settings = settings;
     _isBackgrounded = false;
-    _backgroundMonitoringEnabled = settings.backgroundMonitoring;
     final gen = ++_sessionGen;
 
     Future.microtask(() async {
       await notifications.requestPermissions();
-      if (gen != _sessionGen) return;
-      if (_backgroundMonitoringEnabled) {
-        await notifications.startOrUpdateMonitorService(
-          text: 'Connexion au serveur OpenQiara...',
-        );
-      } else {
-        await notifications.stopMonitorService();
-      }
+      await fcm.requestPermissions();
       if (gen != _sessionGen) return;
       await _startSession(gen);
     });
@@ -652,6 +691,7 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
       refreshSensors(),
       refreshAlarmConfig(),
       refreshUpdateConfig(),
+      refreshPushConfig(),
       refreshWebConfig(),
       refreshHomeKitConfig(),
       refreshCameraConfig(),
@@ -678,7 +718,6 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
         connection: ConnectionStatus.connected,
         lastMessage: 'Flux SSE actif (/api/v1/events).',
       );
-      _syncMonitorServiceBanner();
 
       _sseSub = stream.listen(
         (msg) => _onSseMessage(gen, msg),
@@ -785,7 +824,6 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
       connection: ConnectionStatus.reconnecting,
       lastMessage: '$reason — Nouvelle tentative dans ${seconds}s...',
     );
-    _syncMonitorServiceBanner();
 
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(Duration(seconds: seconds), () {
@@ -835,7 +873,11 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
   }
 
   void _handleAlarmUpdate(AlarmStatus nextAlarm, {bool silent = false}) {
-    final payload = silent
+    // Lorsque Firebase FCM est actif sur ce terminal pour cette centrale,
+    // les notifications d'alarme sont délivrées par FCM (évite les doublons).
+    final fcmHandlesAlerts =
+        state.pushEnabled == true && (_fcm?.isReady ?? false);
+    final payload = (silent || fcmHandlesAlerts)
         ? null
         : buildAlarmNotification(
             previous: _lastAlarmBaseline,
@@ -844,23 +886,9 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
           );
     _lastAlarmBaseline = nextAlarm;
     state = state.copyWith(alarm: nextAlarm);
-    _syncMonitorServiceBanner();
     if (payload != null) {
       _notifications?.showAlarmNotification(payload);
     }
-  }
-
-  void _syncMonitorServiceBanner() {
-    if (!_backgroundMonitoringEnabled) return;
-    final statusText = switch (state.connection) {
-      ConnectionStatus.connected =>
-        'Surveillance active • ${state.alarm?.state.label ?? "Connecté"}',
-      ConnectionStatus.reconnecting => 'Reconnexion à OpenQiara...',
-      ConnectionStatus.connecting => 'Connexion à OpenQiara...',
-      ConnectionStatus.paused => 'Surveillance en pause',
-      ConnectionStatus.unconfigured => 'Non configuré',
-    };
-    _notifications?.startOrUpdateMonitorService(text: statusText);
   }
 
   Future<void> refreshAlarm({bool silent = false}) async {
@@ -999,6 +1027,49 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
     }
     final actual = await _client!.setAutoUpdate(enabled);
     state = state.copyWith(autoUpdateEnabled: actual);
+  }
+
+  Future<void> refreshPushConfig() async {
+    final client = _client;
+    if (client == null) return;
+    final gen = _sessionGen;
+    try {
+      final cfg = await client.fetchPushConfig();
+      if (gen != _sessionGen) return;
+      state = state.copyWith(pushEnabled: cfg.enabled);
+      await _syncFcmSubscription(cfg);
+    } on DioException catch (e) {
+      if (gen != _sessionGen) return;
+      // 404 = firmware openqiarad standard sans endpoint /api/v1/config/push.
+      if (e.response?.statusCode == 404) return;
+      state = state.copyWith(lastMessage: OpenQiaraClient.formatDioError(e));
+    } catch (_) {
+      // Ne bloque pas la session SSE si le relais FCM est momentanément joignable
+    }
+  }
+
+  Future<void> setPushEnabled(bool enabled) async {
+    if (_client == null) {
+      throw StateError('Serveur OpenQiara non configuré.');
+    }
+    final cfg = await _client!.setPushEnabled(enabled);
+    state = state.copyWith(pushEnabled: cfg.enabled);
+    await _syncFcmSubscription(cfg);
+  }
+
+  Future<void> _syncFcmSubscription(PushServerConfig cfg) async {
+    final fcm = _fcm;
+    if (fcm == null) return;
+    final storage = ref.read(settingsStorageProvider);
+    try {
+      if (cfg.enabled && cfg.pushSecret.isNotEmpty) {
+        await fcm.syncSubscription(cfg.pushSecret, storage: storage);
+      } else {
+        await fcm.unsubscribeAll(storage: storage);
+      }
+    } catch (_) {
+      // L'abonnement sera retenté à la prochaine connexion
+    }
   }
 
   Future<void> refreshWebConfig() async {
